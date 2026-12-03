@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="CodeTracker - Tres grupos pelo ALB">
-      <stringProp name="TestPlan.comments">ALB HTTP 80, API em /api. Grupos sequenciais 2/20/100 usuarios por 300s. Jornadas das telas Dashboard, Pecas, Periodos e Pedidos. -Jnavegacao=diferentes (padrao) alterna telas/registros; mesmo usa -Jtela=pecas|dashboard|periodos|pedidos. Login seguido do Dashboard, como no frontend. Informe host e JMETER_PASSWORD. Apenas leitura. Consulte README.md, inclusive divergencias de contrato e fan-out do catalogo.</stringProp>
+      <stringProp name="TestPlan.comments">ALB HTTP 80, API em /api. Grupos sequenciais 2/100/500 usuarios por 300s. Jornadas das telas Dashboard, Pecas, Periodos e Pedidos. -Jnavegacao=diferentes (padrao) alterna telas/registros; mesmo usa -Jtela=pecas|dashboard|periodos|pedidos. Login seguido do Dashboard, como no frontend. Informe host e JMETER_PASSWORD. Apenas leitura. Consulte README.md, inclusive divergencias de contrato e fan-out do catalogo.</stringProp>
       <boolProp name="TestPlan.serialize_threadgroups">true</boolProp>
       <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="Destino ALB">
         <collectionProp name="Arguments.arguments">
@@ -79,12 +79,12 @@ if (!(vars.get(&apos;protocolo&apos;) in [&apos;http&apos;, &apos;https&apos;]))
 if (!vars.get(&apos;email&apos;)?.trim()) erros.add(&apos;Informe -Jemail com uma conta de teste ativa.&apos;)
 if (!System.getenv(&apos;JMETER_PASSWORD&apos;)) erros.add(&apos;Defina a variavel de ambiente JMETER_PASSWORD.&apos;)
 def grupo = props.getProperty(&apos;grupo&apos;, &apos;todos&apos;)
-if (!(grupo in [&apos;todos&apos;, &apos;2&apos;, &apos;20&apos;, &apos;100&apos;])) erros.add(&apos;grupo deve ser todos, 2, 20 ou 100.&apos;)
+if (!(grupo in [&apos;todos&apos;, &apos;2&apos;, &apos;100&apos;, &apos;500&apos;])) erros.add(&apos;grupo deve ser todos, 2, 100 ou 500.&apos;)
 if (!(props.getProperty('navegacao', 'diferentes') in ['mesmo', 'diferentes'])) erros.add('navegacao deve ser mesmo ou diferentes.')
 if (!(props.getProperty('tela', 'pecas') in ['dashboard', 'pecas', 'periodos', 'pedidos'])) erros.add('tela deve ser dashboard, pecas, periodos ou pedidos.')
 def limites = [
     porta: [80, 1, 65535], duracao_s: [300, 2, 86400],
-    rampa_2_s: [2, 1, 86399], rampa_20_s: [20, 1, 86399], rampa_100_s: [60, 1, 86399],
+    rampa_2_s: [2, 1, 86399], rampa_100_s: [60, 1, 86399], rampa_500_s: [60, 1, 86399],
     pausa_ms: [500, 0, 60000], variacao_ms: [500, 0, 60000],
     limite_resposta_ms: [5000, 1, 600000],
     timeout_conexao_ms: [5000, 1, 600000], timeout_resposta_ms: [10000, 1, 600000]
@@ -98,7 +98,7 @@ limites.each { chave, faixa -&gt;
         valores[chave] = texto.toInteger()
     }
 }
-[&apos;2&apos;, &apos;20&apos;, &apos;100&apos;].each { n -&gt;
+[&apos;2&apos;, &apos;100&apos;, &apos;500&apos;].each { n -&gt;
     if (grupo in [&apos;todos&apos;, n] &amp;&amp; valores.duracao_s != null &amp;&amp;
             valores[&quot;rampa_${n}_s&quot;.toString()] != null &amp;&amp;
             valores.duracao_s &lt;= valores[&quot;rampa_${n}_s&quot;.toString()]) {
@@ -114,7 +114,7 @@ if (erros) {
     SampleResult.setStopTestNow(true)
     return
 }
-[&apos;2&apos;, &apos;20&apos;, &apos;100&apos;].each { n -&gt; props.setProperty(&apos;exec.usuarios_&apos; + n, grupo in [&apos;todos&apos;, n] ? n : &apos;0&apos;) }
+[&apos;2&apos;, &apos;100&apos;, &apos;500&apos;].each { n -&gt; props.setProperty(&apos;exec.usuarios_&apos; + n, grupo in [&apos;todos&apos;, n] ? n : &apos;0&apos;) }
 SampleResult.setResponseCode(&apos;200&apos;)
 SampleResult.setResponseMessage(&apos;Parametros validos; nenhuma requisicao externa nesta etapa.&apos;)
 SampleResult.setSuccessful(true)
@@ -146,9 +146,9 @@ SampleResult.setSuccessful(true)
         </ModuleController>
         <hashTree/>
       </hashTree>
-      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="G2 - 20 usuarios" enabled="true">
-        <stringProp name="ThreadGroup.num_threads">${__P(exec.usuarios_20,0)}</stringProp>
-        <stringProp name="ThreadGroup.ramp_time">${__P(rampa_20_s,20)}</stringProp>
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="G2 - 100 usuarios" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">${__P(exec.usuarios_100,0)}</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">${__P(rampa_100_s,60)}</stringProp>
         <stringProp name="ThreadGroup.duration">${__P(duracao_s,300)}</stringProp>
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
         <boolProp name="ThreadGroup.scheduler">true</boolProp>
@@ -168,9 +168,9 @@ SampleResult.setSuccessful(true)
         </ModuleController>
         <hashTree/>
       </hashTree>
-      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="G3 - 100 usuarios" enabled="true">
-        <stringProp name="ThreadGroup.num_threads">${__P(exec.usuarios_100,0)}</stringProp>
-        <stringProp name="ThreadGroup.ramp_time">${__P(rampa_100_s,60)}</stringProp>
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="G3 - 500 usuarios" enabled="true">
+        <stringProp name="ThreadGroup.num_threads">${__P(exec.usuarios_500,0)}</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">${__P(rampa_500_s,60)}</stringProp>
         <stringProp name="ThreadGroup.duration">${__P(duracao_s,300)}</stringProp>
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
         <boolProp name="ThreadGroup.scheduler">true</boolProp>

@@ -321,6 +321,26 @@ Mappings:
           BOOTSTRAP_STAGE=configuration
         }
 
+        fetch_bootstrap_script() {
+          aws cloudformation describe-stack-resource \
+            --region "$1" --stack-name "$2" \
+            --logical-resource-id BootstrapSignalHandle \
+            --query StackResourceDetail.Metadata --output text \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]], end="")' "$3" \
+            > "$4"
+        }
+
+        install_fluent_bit() {
+          [ "$1" = true ] || return 0
+          BOOTSTRAP_STAGE=fluent-bit-install
+          local installer
+          installer=$(mktemp /root/fluent-bit-installer.XXXXXXXX)
+          fetch_bootstrap_script "$2" "$3" FluentBitInstaller "$installer"
+          source "$installer" "$2" "$4" "$BOOTSTRAP_RESOURCE"
+          rm -- "$installer"
+          BOOTSTRAP_STAGE=configuration
+        }
+
         install_backup_archive() {
           local enabled="$1" region="$2" stack="$3" bucket="$4" mode="$5"
           [ "$enabled" = true ] || return 0
@@ -328,12 +348,7 @@ Mappings:
           BOOTSTRAP_STAGE=backup-archive-install
           local installer
           installer=$(mktemp /root/backup-installer.XXXXXXXX)
-          aws cloudformation describe-stack-resource \
-            --region "$region" --stack-name "$stack" \
-            --logical-resource-id BootstrapSignalHandle \
-            --query StackResourceDetail.Metadata --output text \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["BackupInstaller"], end="")' \
-            > "$installer"
+          fetch_bootstrap_script "$region" "$stack" BackupInstaller "$installer"
           bash "$installer" "$region" "$bucket" "$mode"
           rm -- "$installer"
           BOOTSTRAP_STAGE=configuration
@@ -952,6 +967,7 @@ Resources:
           if [ '${EnableBackupArchive}' = true ]; then
             install_packages gnupg python3 ca-certificates curl unzip
             install_aws_cli
+            install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
             BOOTSTRAP_STAGE=backup-gpg-provision
             aws cloudformation describe-stack-resource \
               --region '${AWS::Region}' --stack-name '${AWS::StackId}' \
@@ -982,6 +998,157 @@ Resources:
   BootstrapSignalHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
+      FluentBitInstaller: |
+        configure_fluent_bit() {
+          local region="$1" bucket="$2" resource="$3" codename token instance_id
+          install_packages ca-certificates curl gnupg
+          curl --fail --silent --show-error --location \
+            --connect-timeout 10 --max-time 120 --retry 3 \
+            https://packages.fluentbit.io/fluentbit.key \
+            | gpg --batch --yes --dearmor -o /usr/share/keyrings/fluentbit-keyring.gpg
+          codename=$(. /etc/os-release; printf '%s' "$VERSION_CODENAME")
+          printf 'deb [signed-by=/usr/share/keyrings/fluentbit-keyring.gpg] https://packages.fluentbit.io/ubuntu/%s %s main\n' \
+            "$codename" "$codename" > /etc/apt/sources.list.d/fluent-bit.list
+          chmod 644 /usr/share/keyrings/fluentbit-keyring.gpg /etc/apt/sources.list.d/fluent-bit.list
+          update_apt
+          install_packages fluent-bit
+          BOOTSTRAP_STAGE=fluent-bit-configuration
+          systemctl stop fluent-bit
+
+          token=$(curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --retry 3 \
+            --request PUT --header 'X-aws-ec2-metadata-token-ttl-seconds: 21600' \
+            http://169.254.169.254/latest/api/token)
+          instance_id=$(curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --retry 3 \
+            --header "X-aws-ec2-metadata-token: $token" \
+            http://169.254.169.254/latest/meta-data/instance-id)
+          if [[ ! "$instance_id" =~ ^i-[0-9a-f]+$ ]]; then
+            echo 'IMDS retornou um identificador EC2 invalido para o Fluent Bit.' >&2
+            return 1
+          fi
+          install -d -m 700 /var/lib/fluent-bit /var/lib/fluent-bit/storage /var/lib/fluent-bit/s3
+          install -d -m 755 /etc/fluent-bit /etc/systemd/system/fluent-bit.service.d
+          cat > /etc/fluent-bit/fluent-bit.conf <<CONFIG
+        [SERVICE]
+            Flush                     5
+            Grace                     30
+            Log_Level                 info
+            Parsers_File              /etc/fluent-bit/parsers.conf
+            storage.path              /var/lib/fluent-bit/storage
+            storage.sync              normal
+            storage.checksum          On
+            storage.max_chunks_up     16
+            storage.backlog.mem_limit 8M
+
+        [INPUT]
+            Name                systemd
+            Tag                 host.*
+            DB                  /var/lib/fluent-bit/journal.db
+            Read_From_Tail      On
+            Systemd_Filter_Type Or
+            Systemd_Filter      _TRANSPORT=kernel
+            Systemd_Filter      _SYSTEMD_UNIT=ssh.service
+            Systemd_Filter      _SYSTEMD_UNIT=docker.service
+            Systemd_Filter      _SYSTEMD_UNIT=containerd.service
+            Systemd_Filter      _SYSTEMD_UNIT=mysql.service
+            Systemd_Filter      _SYSTEMD_UNIT=cron.service
+            Systemd_Filter      _SYSTEMD_UNIT=codetracker-database-backup.service
+            Systemd_Filter      _SYSTEMD_UNIT=codetracker-database-failover.service
+            Systemd_Filter      _SYSTEMD_UNIT=label-swarm-workers.service
+            storage.type        filesystem
+
+        [FILTER]
+            Name   record_modifier
+            Match  *
+            Record ec2_instance_id $instance_id
+            Record cfn_resource $resource
+            Record aws_region $region
+
+        [OUTPUT]
+            Name                 s3
+            Match                *
+            bucket               $bucket
+            region               $region
+            use_put_object       On
+            total_file_size      50M
+            upload_timeout       1h
+            compression          gzip
+            store_dir            /var/lib/fluent-bit/s3
+            store_dir_limit_size 512M
+            s3_key_format        /logs/fluent-bit/$resource/$instance_id/\$TAG/%Y/%m/%d/%H/%M-%S-\$UUID.json.gz
+            send_content_md5     On
+            tls                  On
+            tls.verify           On
+            Retry_Limit          5
+        CONFIG
+          if command -v docker >/dev/null; then
+            cat >> /etc/fluent-bit/fluent-bit.conf <<'DOCKER'
+
+        [INPUT]
+            Name              tail
+            Tag               docker
+            Path              /var/lib/docker/containers/*/*-json.log
+            Path_Key          container_log
+            DB                /var/lib/fluent-bit/docker.db
+            multiline.parser  docker
+            Read_From_Head    On
+            Refresh_Interval  10
+            Rotate_Wait       30
+            Buffer_Max_Size   1M
+            Skip_Long_Lines   On
+            storage.type      filesystem
+        DOCKER
+          fi
+          if command -v mysqld >/dev/null; then
+            cat >> /etc/fluent-bit/fluent-bit.conf <<'MYSQL'
+
+        [INPUT]
+            Name              tail
+            Tag               mysql
+            Path              /var/log/mysql/error.log
+            DB                /var/lib/fluent-bit/mysql.db
+            Read_From_Head    On
+            Refresh_Interval  10
+            Rotate_Wait       30
+            Buffer_Max_Size   1M
+            Skip_Long_Lines   On
+            storage.type      filesystem
+        MYSQL
+          fi
+          chmod 600 /etc/fluent-bit/fluent-bit.conf
+          cat > /etc/systemd/system/fluent-bit.service.d/codetracker.conf <<'UNIT'
+        [Unit]
+        Wants=network-online.target
+        After=network-online.target
+        StartLimitIntervalSec=0
+
+        [Service]
+        User=root
+        Group=root
+        UMask=0077
+        Restart=always
+        RestartSec=10
+        TimeoutStopSec=45
+        UNIT
+          /opt/fluent-bit/bin/fluent-bit --dry-run --config /etc/fluent-bit/fluent-bit.conf
+          printf '{"event":"fluent-bit-bootstrap","ec2_instance_id":"%s","cfn_resource":"%s"}\n' \
+            "$instance_id" "$resource" > /var/lib/fluent-bit/bootstrap.json
+          aws s3 cp /var/lib/fluent-bit/bootstrap.json \
+            "s3://$bucket/logs/fluent-bit/$resource/$instance_id/bootstrap.json" \
+            --region "$region" --only-show-errors
+          rm -- /var/lib/fluent-bit/bootstrap.json
+          systemctl daemon-reload
+          systemctl enable fluent-bit
+          systemctl restart fluent-bit
+          sleep 3
+          if ! systemctl is-active --quiet fluent-bit; then
+            journalctl -u fluent-bit --no-pager -n 50 >&2
+            echo 'Fluent Bit nao iniciou; bootstrap interrompido.' >&2
+            return 1
+          fi
+        }
+        configure_fluent_bit "$@"
+        unset -f configure_fluent_bit
+
       BackupKeyGenerator: |
         import json
         import os
@@ -1388,6 +1555,22 @@ Resources:
           mail_password:
             external: true
             name: codetracker-mail-password
+      WorkerSetupUnit: |
+        [Unit]
+        Description=Configura workers e publica a aplicacao no Docker Swarm
+        After=docker.service
+        Requires=docker.service
+        StartLimitIntervalSec=0
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/label-swarm-workers
+        RemainAfterExit=yes
+        Restart=on-failure
+        RestartSec=15
+
+        [Install]
+        WantedBy=multi-user.target
       WorkerSetupScript: !Sub |
         #!/bin/bash
         set -euo pipefail
@@ -1546,6 +1729,7 @@ Resources:
 
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
 
           hostnamectl set-hostname swarm-manager-az1
           systemctl enable docker
@@ -1608,41 +1792,18 @@ Resources:
             --overwrite
           mkdir -p /opt/codetracker
 
-          BOOTSTRAP_STAGE=swarm-compose-download
+          BOOTSTRAP_STAGE=swarm-configuration-download
           aws cloudformation describe-stack-resource \
-            --region '${AWS::Region}' --stack-name '${AWS::StackId}' \
+            --region '${AWS::Region}' --stack-name '${AWS::StackName}' \
             --logical-resource-id SwarmManagerInstance \
             --query StackResourceDetail.Metadata --output text \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["StackCompose"], end="")' \
-            > /opt/codetracker/stack.yml
-
-          BOOTSTRAP_STAGE=swarm-worker-setup-download
-          aws cloudformation describe-stack-resource \
-            --region '${AWS::Region}' --stack-name '${AWS::StackId}' \
-            --logical-resource-id SwarmManagerInstance \
-            --query StackResourceDetail.Metadata --output text \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["WorkerSetupScript"], end="")' \
-            > /usr/local/sbin/label-swarm-workers
+            | python3 -c 'import json, sys; from pathlib import Path
+          data = json.load(sys.stdin)
+          Path("/opt/codetracker/stack.yml").write_text(data["StackCompose"], encoding="utf-8")
+          Path("/usr/local/sbin/label-swarm-workers").write_text(data["WorkerSetupScript"], encoding="utf-8")
+          Path("/etc/systemd/system/label-swarm-workers.service").write_text(data["WorkerSetupUnit"], encoding="utf-8")'
           bash -n /usr/local/sbin/label-swarm-workers
           chmod 750 /usr/local/sbin/label-swarm-workers
-
-          cat > /etc/systemd/system/label-swarm-workers.service <<'SERVICE'
-          [Unit]
-          Description=Configura workers e publica a aplicacao no Docker Swarm
-          After=docker.service
-          Requires=docker.service
-          StartLimitIntervalSec=0
-
-          [Service]
-          Type=oneshot
-          ExecStart=/usr/local/sbin/label-swarm-workers
-          RemainAfterExit=yes
-          Restart=on-failure
-          RestartSec=15
-
-          [Install]
-          WantedBy=multi-user.target
-          SERVICE
 
           systemctl daemon-reload
           systemctl enable label-swarm-workers.service
@@ -1687,11 +1848,13 @@ Resources:
         - |
           #!/bin/bash
           BOOTSTRAP_RESOURCE=BackendInstanceAz1
+          # Backup cleanup: ${ArchiveCleanup}
           BOOTSTRAP_SIGNAL_URL='${BootstrapSignalHandle}'
           ${BootstrapScript}
 
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
 
           hostnamectl set-hostname backend-az1
           systemctl enable docker
@@ -1771,6 +1934,9 @@ Resources:
 
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
 
+          ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
+          ArchiveCleanup: !If [BackupArchiveEnabled, !Ref BackupArchiveCleanup, 'disabled']
+
   BackendInstanceAz2:
     Type: AWS::EC2::Instance
     DependsOn:
@@ -1803,11 +1969,13 @@ Resources:
         - |
           #!/bin/bash
           BOOTSTRAP_RESOURCE=BackendInstanceAz2
+          # Backup cleanup: ${ArchiveCleanup}
           BOOTSTRAP_SIGNAL_URL='${BootstrapSignalHandle}'
           ${BootstrapScript}
 
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
 
           hostnamectl set-hostname backend-az2
           systemctl enable docker
@@ -1886,6 +2054,8 @@ Resources:
           fi
 
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
+          ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
+          ArchiveCleanup: !If [BackupArchiveEnabled, !Ref BackupArchiveCleanup, 'disabled']
 
   DatabaseDataVolume:
     Type: AWS::EC2::Volume
@@ -1963,6 +2133,7 @@ Resources:
 
           install_packages mysql-server git apache2-utils ca-certificates curl unzip
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
           systemctl enable --now mysql
 
           cat > /etc/mysql/mysql.conf.d/zz-lamar-network.cnf <<'MYSQL_CONFIG'
@@ -2358,6 +2529,7 @@ Resources:
 
           install_packages mysql-server python3 ca-certificates curl unzip openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
           BOOTSTRAP_STAGE=database-host-configuration
           log_bootstrap "Iniciando etapa $BOOTSTRAP_STAGE."
           hostnamectl set-hostname database-standby-az1
@@ -2546,11 +2718,13 @@ Resources:
         - |
           #!/bin/bash
           BOOTSTRAP_RESOURCE=WebInstanceAz1
+          # Backup cleanup: ${ArchiveCleanup}
           BOOTSTRAP_SIGNAL_URL='${BootstrapSignalHandle}'
           ${BootstrapScript}
 
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
 
           hostnamectl set-hostname web-az1
           systemctl enable docker
@@ -2600,6 +2774,9 @@ Resources:
 
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
 
+          ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
+          ArchiveCleanup: !If [BackupArchiveEnabled, !Ref BackupArchiveCleanup, 'disabled']
+
   WebInstanceAz2:
     Type: AWS::EC2::Instance
     DependsOn:
@@ -2631,11 +2808,13 @@ Resources:
         - |
           #!/bin/bash
           BOOTSTRAP_RESOURCE=WebInstanceAz2
+          # Backup cleanup: ${ArchiveCleanup}
           BOOTSTRAP_SIGNAL_URL='${BootstrapSignalHandle}'
           ${BootstrapScript}
 
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
+          install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
 
           hostnamectl set-hostname web-az2
           systemctl enable docker
@@ -2684,6 +2863,8 @@ Resources:
           fi
 
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
+          ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
+          ArchiveCleanup: !If [BackupArchiveEnabled, !Ref BackupArchiveCleanup, 'disabled']
 
   ApplicationLoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer

@@ -763,15 +763,20 @@ Se houver dados a preservar, faca backup antes de excluir qualquer stack.
 ### O que acontece durante o bootstrap
 
 Para respeitar o limite EC2 de **16384 bytes de UserData decodificado**, o
-manager baixa `StackCompose` e `WorkerSetupScript` de seu proprio Metadata
-no CloudFormation antes de instalar/publicar os servicos. O instance profile
+manager baixa `StackCompose`, `WorkerSetupScript` e `WorkerSetupUnit` de seu
+proprio Metadata em uma unica consulta ao CloudFormation antes de
+instalar/publicar os servicos. O instance profile
 precisa de `cloudformation:DescribeStackResource` tambem para
 `SwarmManagerInstance`, mesmo com backup desabilitado. Nenhum valor de Docker
 secret foi movido para esses metadados. Falha de download ou sintaxe do script
 interrompe o bootstrap. Os testes medem o UserData em bytes **apos** substituir
-parametros, inclusive senha SMTP longa, ARN realista da stack e backup ligado
-ou desligado; medir somente os placeholders nao reproduz o tamanho recebido
-pela EC2.
+parametros, inclusive senha SMTP longa, ARN/nome longos da stack, URL assinada
+de sinalizacao e backup ligado ou desligado; medir somente os placeholders
+nao reproduz o tamanho recebido pela EC2.
+
+Com `EnableBackupArchive=true`, as oito EC2 tambem baixam `FluentBitInstaller`
+do Metadata de `BootstrapSignalHandle`. O instalador reutiliza os helpers APT
+com timeout do bootstrap; sua configuracao nao e repetida no UserData.
 
 O manager AZ1 publica `/<EnvironmentName>/swarm/stack-id` somente depois do IP,
 do token de worker e da criacao dos secrets. Os workers so usam
@@ -963,6 +968,8 @@ O recurso nao depende do Access Point usado no procedimento manual.
 Para habilitar, basta definir **`EnableBackupArchive=true`** na criacao,
 alem dos parametros usuais da infraestrutura. O padrao continua `false` para
 nao exigir novos servicos/permissoes de quem nao utiliza o arquivamento.
+Essa mesma opcao habilita o Fluent Bit nas oito EC2, usando o bucket criado
+para os backups; nao ha outro parametro ou bucket para esta coleta.
 Nao ha mais parametros de URI ou fingerprint nem necessidade de gerar ou
 enviar chaves manualmente antes do deploy.
 
@@ -1290,6 +1297,121 @@ cfn-lint '.\IaC_Grupo7\IaC CloudFormation\cloudformationCodeTracker.yaml'
 Os testes executam shell/tar/SHA-256 reais com AWS, MySQL e GPG simulados,
 incluindo geracao unica, reutilizacao e custodia anterior a publicacao;
 nao comprovam permissoes AWS, criptografia real nem tempos de recuperacao.
+
+#### Logs das EC2 e do Docker no mesmo bucket (Fluent Bit)
+
+Com `EnableBackupArchive=true`, o bootstrap instala o pacote nativo
+`fluent-bit` do repositorio APT oficial assinado para Ubuntu. Nao e um
+container Swarm: o servico systemd roda em **todas as oito EC2**, inclusive
+bastion e bancos sem Docker, e inicia novamente apos reboot.
+E necessario acesso HTTPS a `packages.fluentbit.io` e ao S3, inclusive pelo
+NAT nos hosts privados. Usa credenciais temporarias do instance profile
+via IMDS; nao sao criadas access keys.
+
+Fontes coletadas:
+
+- Journal do kernel, SSH, Docker/containerd, MySQL, cron e dos servicos
+  `codetracker-database-backup`, `codetracker-database-failover` e
+  `label-swarm-workers`.
+- Nos **cinco hosts Docker** (manager, dois backends e dois frontends),
+  stdout/stderr dos containers em
+  `/var/lib/docker/containers/*/*-json.log`, com parser multiline Docker.
+  Isto inclui aplicacao e RabbitMQ, mantendo o caminho com o ID do container.
+  Pressupoe o driver padrao `json-file` da instalacao nova de Docker.
+- Nos dois bancos, tambem `/var/log/mysql/error.log`.
+
+Nao coleta metricas de CPU/memoria, arquivos internos arbitrarios dos
+containers, dados MySQL, secrets ou arquivos completos de syslog/cloud-init.
+O journal e selecionado por servico para nao exportar a saida de cloud-init,
+que pode conter credenciais do UserData. Isso **nao e um sanitizador**:
+se a propria aplicacao registrar senhas/dados sensiveis em stdout, eles
+tambem serao enviados. Restrinja leitura do bucket e nao registre segredos.
+
+O output S3 usa **`upload_timeout 1h`**, `use_put_object On`,
+`total_file_size 50M`, HTTPS com verificacao TLS e compressao gzip.
+Cada lote com registros e enviado ao atingir aproximadamente uma hora
+desde seu inicio **ou 50 MB antes da compressao**, o que ocorrer primeiro.
+Nao e um cron na virada da hora: ha o intervalo de flush/verificacao e a
+latencia de rede; falhas podem atrasar a entrega. Sem novos registros nao
+ha arquivo vazio a cada hora. Paradas/reinicios podem antecipar o envio.
+O cron dos backups e os timers MySQL **nao foram alterados**.
+
+Destino no output `BackupArchiveBucketName`:
+
+```text
+Mesmo bucket S3 privado
+  backups/...                              backups GPG existentes
+  logs/HOST/banco|app/ID.log                logs do backup existentes
+  logs/fluent-bit/LOGICAL_ID/INSTANCE_ID/
+    bootstrap.json                         prova inicial de escrita no S3
+    host.UNIDADE/AAAA/MM/DD/HH/ARQUIVO.json.gz
+    docker/AAAA/MM/DD/HH/ARQUIVO.json.gz
+    mysql/AAAA/MM/DD/HH/ARQUIVO.json.gz
+```
+
+Cada arquivo gzip contem JSON por linha, com `ec2_instance_id`,
+`cfn_resource` e `aws_region`; os nomes incluem UUID para evitar colisao.
+A data no caminho corresponde ao primeiro registro do lote, nao
+necessariamente ao instante de upload. O plugin envia `Content-MD5` para
+o S3 rejeitar um corpo alterado na transferencia. Os logs usam SSE-S3
+do bucket, **nao** a chave GPG dos pacotes de backup.
+
+Configuracao: `/etc/fluent-bit/fluent-bit.conf`; override systemd:
+`/etc/systemd/system/fluent-bit.service.d/codetracker.conf`.
+Cursores SQLite e buffers ficam em `/var/lib/fluent-bit`, restritos a root.
+O journal comeca nos registros novos da primeira instalacao; arquivos
+Docker/MySQL existentes sao lidos desde o inicio, com cursor nas proximas
+execucoes. Linhas de arquivos maiores que 1 MB sao ignoradas com aviso
+do tail. O buffer proprio do output S3 tem limite de **512 MB por EC2**;
+o engine tambem usa buffer em filesystem, portanto esse valor **nao**
+limita todo o espaco em disco do agente. Monitore espaco livre e erros:
+o limite de retries e cinco, e indisponibilidade prolongada, esgotamento
+de buffer, rotacao antes da leitura ou perda do volume podem causar lacunas.
+Nao ha garantia de entrega exatamente uma vez nem substituicao do backup.
+
+O instance profile externo precisa de `s3:PutObject` em
+`arn:aws:s3:::BUCKET/logs/fluent-bit/*` nas oito EC2, alem de
+`cloudformation:DescribeStackResource` ja descrito. A permissao existente
+em `logs/*` abrange esse prefixo. Nao precisa adicionar acesso publico,
+ACLs ou permissao de listar o bucket ao agente. O bootstrap valida a
+configuracao, grava `bootstrap.json` pelo AWS CLI, inicia o servico e
+confere que esta ativo; falhas interrompem a criacao em vez de serem
+silenciadas. O objeto inicial comprova escrita pelo CLI, **nao** que o
+primeiro lote do Fluent Bit ja foi entregue.
+
+Depois do deploy, em cada EC2:
+
+```bash
+sudo systemctl status fluent-bit --no-pager
+sudo journalctl -u fluent-bit --since '2 hours ago' --no-pager
+sudo du -sh /var/lib/fluent-bit
+df -h /
+```
+
+Com uma identidade autorizada a `s3:ListBucket`, consulte os objetos reais
+apos aproximadamente uma hora de atividade (ajuste bucket/regiao):
+
+```bash
+BUCKET=NOME_DO_OUTPUT_BackupArchiveBucketName
+aws s3 ls "s3://$BUCKET/logs/fluent-bit/" --recursive --region us-east-1
+```
+
+Confirme arquivos `.json.gz`, nao somente `bootstrap.json`, e procure
+`Successfully uploaded object` ou erros no journal do agente.
+Os testes locais nao comprovam IAM, IMDS, journal da AMI ou entrega horaria
+na conta AWS. Para executar os contratos offline:
+
+```powershell
+python -m unittest discover -s '.\IaC_Grupo7\IaC CloudFormation\tests' -p 'fluent_bit_test.py'
+```
+
+Como o restante desse bootstrap, a instalacao automatica e para **novas
+EC2**: atualizar somente o template nao executa UserData em instancias ja
+inicializadas. Planeje migracao sem apagar bancos existentes.
+Todas as oito EC2 dependem da limpeza do bucket na ordem de criacao:
+na exclusao da stack, sao encerradas antes de esvaziar o S3, impedindo
+novas gravacoes durante a limpeza. **Logs, backups e buffers locais
+tambem sao excluidos com a stack**, sem novos recursos retidos.
 
 ## 4. Subir o monitoramento opcional
 

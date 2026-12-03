@@ -70,8 +70,10 @@ class ArchiveContracts(unittest.TestCase):
         cleanup = TEMPLATE["Resources"]["BackupArchiveCleanup"]
         self.assertEqual(cleanup["Properties"]["Bucket"], {"Ref": "BackupArchiveBucket"})
         self.assertEqual(cleanup["DependsOn"], "BackupArchiveBucketPolicy")
-        for name in ("BastionInstance", "SwarmManagerInstance", "DatabaseInstance", "DatabaseStandbyInstance"):
-            script, variables = TEMPLATE["Resources"][name]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"]
+        for resource in TEMPLATE["Resources"].values():
+            if resource["Type"] != "AWS::EC2::Instance":
+                continue
+            script, variables = resource["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"]
             self.assertIn("${ArchiveCleanup}", script)
             self.assertEqual(variables["ArchiveCleanup"], {
                 "Fn::If": ["BackupArchiveEnabled", {"Ref": "BackupArchiveCleanup"}, "disabled"],

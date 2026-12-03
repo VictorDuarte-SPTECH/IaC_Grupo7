@@ -9,13 +9,13 @@ O template economico nao tem Load Balancer; este plano nao se destina a ele.
 
 ## Cenarios e fluxo
 
-Os tres grupos executam **sequencialmente**, nao somam 122 usuarios:
+Os tres grupos executam **sequencialmente**, nao somam 602 usuarios:
 
 | Grupo | Usuarios virtuais | Rampa | Duracao total | Patamar nominal apos rampa |
 | --- | ---: | ---: | ---: | ---: |
 | G1 | 2 | 2 s | 300 s | 298 s |
-| G2 | 20 | 20 s | 300 s | 280 s |
-| G3 | 100 | 60 s | 300 s | 240 s |
+| G2 | 100 | 60 s | 300 s | 240 s |
+| G3 | 500 | 60 s | 300 s | 240 s |
 
 A duracao inclui a rampa; o fluxo repete ate o prazo, em vez de terminar
 apos cinco iteracoes. Ha ainda um setUp de uma thread para validar parametros
@@ -45,6 +45,11 @@ As antigas consultas genericas a `/usuarios/me`, `/clientes` e
 
 Cada navegacao representa reabrir uma tela e clicar em "Ver mais".
 Nao executa botoes de criar/editar/excluir/fechar periodo ou gerar etiquetas.
+
+**Os endpoints de etiquetas nao sao testados neste plano:** nem
+`POST /api/etiquetas/{itemId}/fila`, nem
+`GET /etiquetas-api/etiquetas/{itemId}/pdf`, nem
+`GET /etiquetas-api/etiquetas/solicitacoes/{id}`.
 
 | Tela / acao | Chamadas reais pelo ALB (todas GET, exceto login POST) |
 | --- | --- |
@@ -132,7 +137,7 @@ Exemplo de todos consultando a mesma peca:
 ```
 
 O comando sem `-Navegacao` simula navegacao distribuida nas quatro telas.
-Os grupos 2/20/100, duracoes e relatorios automaticos permanecem iguais.
+Os grupos 2/100/500, duracoes e relatorios automaticos independem do modo de navegacao.
 
 Cada execucao cria uma subpasta unica em `resultados` ao lado do script,
 independentemente da pasta atual do terminal (ou em `-PastaSaida`, se
@@ -168,8 +173,10 @@ Para gerar relatorios de uma execucao **ja salva**, sem enviar requisicoes:
 O JTL original nao e alterado. Precisa ser CSV com cabecalho separado por
 virgulas, timestamp em milissegundos e campos padrao do dashboard JMeter.
 O resumo exige `timeStamp`, `elapsed`, `label`, `success` e `grpThreads`,
-com os rotulos `G1 - 2 usuarios :: ...`, `G2 - 20 usuarios :: ...` e
-`G3 - 100 usuarios :: ...`. Uma execucao feita na GUI sem salvar amostras
+com os rotulos `G1 - 2 usuarios :: ...`, `G2 - 100 usuarios :: ...` e
+`G3 - 500 usuarios :: ...`. O resumo tambem aceita os rotulos antigos de
+20 e 100 usuarios para relatorios de execucoes anteriores.
+Uma execucao feita na GUI sem salvar amostras
 em JTL nao pode ser reconstruida apenas pelo `jmeter.log`.
 
 ### Execucao manual
@@ -218,13 +225,13 @@ Use arquivos/pastas novos a cada rodada (o dashboard exige destino vazio).
 | Parametro `-J...` | Padrao / limites |
 | --- | --- |
 | `host` | Obrigatorio; DNS do ALB, sem esquema/porta/caminho |
-| `grupo` | `todos`; tambem aceita `2`, `20` ou `100`, isoladamente |
+| `grupo` | `todos`; tambem aceita `2`, `100` ou `500`, isoladamente |
 | `navegacao` | `diferentes`; ou `mesmo` para repetir uma jornada |
 | `tela` | `pecas`; usada somente em `navegacao=mesmo`; aceita `dashboard`, `periodos`, `pedidos` |
 | `email` | `admin@teste.com`; prefira conta dedicada, ativa |
 | `protocolo`, `porta` | `http`, `80`; TLS exige listener configurado |
 | `duracao_s` | 300 por grupo; 2 a 86400; maior que a rampa dos selecionados |
-| `rampa_2_s`, `rampa_20_s`, `rampa_100_s` | 2, 20 e 60; 1 a 86399 |
+| `rampa_2_s`, `rampa_100_s`, `rampa_500_s` | 2, 60 e 60; 1 a 86399 |
 | `pausa_ms`, `variacao_ms` | 500 e 500; cada um entre 0 e 60000 |
 | `limite_resposta_ms` | 5000; 1 a 600000 |
 | `timeout_conexao_ms`, `timeout_resposta_ms` | 5000 e 10000; 1 a 600000 |

@@ -405,7 +405,8 @@ for resource in BastionInstance SwarmManagerInstance BackendInstanceAz1 BackendI
   ' "$template")
   script=${script/SHELL_HELPER_MARKER/$helper}
   [[ "$script" == *"BOOTSTRAP_RESOURCE=$resource"* ]]
-  [[ "$script" != *'fluent-bit'* ]]
+  [[ "$script" == *"install_fluent_bit '\${EnableBackupArchive}'"* ]]
+  [[ "$script" == *'# Backup cleanup: ${ArchiveCleanup}'* ]]
   printf '%s\n' "$script" | bash -n
   [[ $(printf '%s' "$script" | wc -c) -lt 16384 ]]
   instance=$(awk -v resource="$resource" '
@@ -426,8 +427,10 @@ for resource in BastionInstance SwarmManagerInstance BackendInstanceAz1 BackendI
 done
 printf 'PASS: quatro t3.micro, dois t3.small e dois t3.medium\n'
 grep -Fq 'Count: 8' "$template"
-! grep -Eiq 'fluent.?bit|BronzeLogs|AWS::S3::Bucket|s3:PutObject' "$template"
-printf 'PASS: oito scripts validos sem Fluent Bit nem acesso a buckets\n'
+! grep -Eiq 'BronzeLogs' "$template"
+grep -Fq 'upload_timeout       1h' "$template"
+grep -Fq 'store_dir_limit_size 512M' "$template"
+printf 'PASS: oito scripts validos com Fluent Bit opcional e bucket compartilhado de backup\n'
 grep -Fq 'systemctl start --no-block label-swarm-workers.service' "$template"
 alb_dependencies=$(awk '/^  ApplicationLoadBalancer:/ { extracting = 1; next } extracting && /^    Properties:/ { exit } extracting { print }' "$template")
 [[ "$alb_dependencies" == *InternetGatewayAttachment* && "$alb_dependencies" == *PublicDefaultRoute* ]]

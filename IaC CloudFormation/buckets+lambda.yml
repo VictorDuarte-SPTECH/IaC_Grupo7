@@ -1,6 +1,15 @@
 ---
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Data lake Ipeadata e Comex Stat com snapshots, schemas Silver, catalogo Glue e limpeza automatica.
+Description: Data lake Ipeadata e Comex Stat com snapshots Silver e Gold, catalogos Glue, Athena e limpeza automatica.
+
+# A Lambda de ingestao coleta as fontes; o Glue publica snapshots no Silver.
+# Relatorios Silver PUBLISHED acionam a publicacao no Gold, sem producao nacional.
+# Recursos iniciais aguardam a ingestao Silver e confirmam a publicacao Gold na stack.
+# Comex e transformado pelo Glue: descricao contendo Parte (sem distinguir caixa)
+# recebe categoria Parte; as demais recebem Empilhadeiras. Mes ja e inteiro no Silver.
+# Athena consulta apenas o snapshot Gold catalogado, nao todos os historicos.
+# LabRole deve permitir S3, Glue (catalogo e execucao de jobs), Athena e sqs:SendMessage.
+# A exclusao da stack continua apagando os buckets, inclusive os resultados Athena.
 
 Parameters:
   EnableComex:
@@ -21,7 +30,7 @@ Parameters:
   InitialLoadRevision:
     Type: String
     Default: '3'
-    Description: Altere para repetir as cargas iniciais ao atualizar a stack.
+    Description: Altere para repetir as cargas iniciais Bronze, Silver e Gold ao atualizar a stack.
   ScheduleExpression:
     Type: String
     Default: 'cron(0 6 1 * ? *)'
@@ -57,6 +66,9 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
 
@@ -68,6 +80,32 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireQueryResults
+            Status: Enabled
+            ExpirationInDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
 
@@ -169,6 +207,7 @@ Resources:
         - Ref: SilverBucket
         - Ref: GoldBucket
         - Ref: ArtifactsBucket
+        - Ref: AthenaResultsBucket
 
   ScriptPublisherFunction:
     Type: AWS::Lambda::Function
@@ -469,6 +508,464 @@ Resources:
       DatabaseInput:
         Description: Schemas Silver tipados e rastreaveis de Ipeadata e Comex Stat.
 
+  GoldDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Description: Snapshots Gold publicados de Ipeadata e Comex Stat para Athena e Grafana.
+
+  GoldGlueScript:
+    Type: Custom::GlueScript
+    DependsOn: EmptyBucketsOnDelete
+    Properties:
+      ServiceToken: !GetAtt ScriptPublisherFunction.Arn
+      Bucket: !Ref ArtifactsBucket
+      Key: !Sub "_glue/${AWS::StackName}/silver_to_gold.py"
+      Script: |
+        import sys
+
+        from awsglue.utils import getResolvedOptions
+        from pyspark.sql import SparkSession, functions as F
+
+        def categorize_imports(frame):
+            fields = {field.name: field.dataType.simpleString() for field in frame.schema.fields}
+            if fields.get('ncm_descricao') != 'string' or 'categoria' in fields:
+                raise ValueError('Comex Silver deve conter ncm_descricao textual e nao conter categoria')
+            return frame.withColumn(
+                'categoria',
+                F.when(F.lower(F.col('ncm_descricao')).contains('parte'), F.lit('Parte'))
+                 .otherwise(F.lit('Empilhadeiras')))
+
+        def transform(spark, args):
+            key, target = args['SOURCE_KEY'], args['TARGET_KEY']
+            if not key.startswith('comexstat/') or not key.endswith('.parquet/'):
+                raise ValueError('Transformacao Gold aceita somente snapshots Parquet Comex')
+            if not target.startswith('transformed/') or not target.endswith('/' + key):
+                raise ValueError('Destino Gold deve ser um snapshot transformado separado do Silver')
+            expected = int(args['EXPECTED_RECORDS'])
+            if expected <= 0:
+                raise ValueError('Contagem esperada deve ser positiva')
+            frame = spark.read.parquet(f"s3://{args['SOURCE_BUCKET']}/{key}").cache()
+            try:
+                if frame.count() != expected:
+                    raise ValueError('Contagem Silver diverge do relatorio publicado')
+                transformed = categorize_imports(frame)
+                output = f"s3://{args['TARGET_BUCKET']}/{target}"
+                transformed.write.mode('overwrite').parquet(output)
+                saved = spark.read.parquet(output)
+                if saved.count() != expected or saved.schema.simpleString() != transformed.schema.simpleString():
+                    raise ValueError('Parquet Gold nao preservou a contagem ou o schema transformado')
+                print(f"Gold Comex transformado: {output} ({expected} registros; categoria incluida)")
+            finally:
+                frame.unpersist()
+
+        def main():
+            args = getResolvedOptions(
+                sys.argv, ['SOURCE_BUCKET', 'SOURCE_KEY', 'TARGET_BUCKET', 'TARGET_KEY', 'EXPECTED_RECORDS'])
+            transform(SparkSession.builder.getOrCreate(), args)
+
+        if __name__ == '__main__':
+            main()
+
+  SilverToGoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${AWS::StackName}-silver-to-gold"
+      Role: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+      GlueVersion: '4.0'
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 10
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !GetAtt GoldGlueScript.ScriptS3Uri
+
+  GoldAthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-gold"
+      Description: Consultas Gold; resultados privados por 30 dias e limite de 1 GiB por consulta.
+      State: ENABLED
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 1073741824
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${AthenaResultsBucket}/results/"
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+
+  GoldIpeaQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub "${AWS::StackName}-gold-cambio"
+      Description: Serie de cambio do ultimo snapshot Gold; adequada para painel temporal.
+      Database: !Ref GoldDatabase
+      WorkGroup: !Ref GoldAthenaWorkGroup
+      QueryString: |
+        SELECT data_referencia, taxa_cambio
+        FROM ipeadata
+        WHERE taxa_cambio IS NOT NULL
+        ORDER BY data_referencia;
+
+  GoldComexQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub "${AWS::StackName}-gold-importacoes"
+      Description: Importacoes mensais por categoria; exige publicacao Comex transformada valida.
+      Database: !Ref GoldDatabase
+      WorkGroup: !Ref GoldAthenaWorkGroup
+      QueryString: |
+        SELECT data_referencia, categoria,
+               SUM(valor_fob_usd) AS valor_fob_usd,
+               SUM(quilograma_liquido) AS quilograma_liquido
+        FROM comexstat
+        GROUP BY data_referencia, categoria
+        ORDER BY data_referencia, categoria;
+
+  GoldPublicationFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  GoldPublicationFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: EmptyBucketsOnDelete
+    Properties:
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role:
+        Fn::Sub: "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+      Timeout: 900
+      MemorySize: 512
+      ReservedConcurrentExecutions: 1
+      DeadLetterConfig:
+        TargetArn: !GetAtt GoldPublicationFailureQueue.Arn
+      Environment:
+        Variables:
+          SILVER_BUCKET: !Ref SilverBucket
+          GOLD_BUCKET: !Ref GoldBucket
+          SILVER_DATABASE: !Ref SilverDatabase
+          GOLD_DATABASE: !Ref GoldDatabase
+          GOLD_JOB_NAME: !Ref SilverToGoldJob
+          GOLD_TRANSFORM_REVISION: !GetAtt GoldGlueScript.ScriptSha256
+      Code:
+        ZipFile: |
+          import copy
+          import json
+          import logging
+          import os
+          import re
+          import time
+          from datetime import datetime, timezone
+
+          import boto3
+          import cfnresponse
+
+          s3 = boto3.client('s3')
+          glue = boto3.client('glue')
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          SOURCES = ('ipeadata', 'comexstat')
+          MAX_REPORT_BYTES = 64 * 1024
+
+          def read_report(bucket, key):
+              with s3.get_object(Bucket=bucket, Key=key)['Body'] as body:
+                  raw = body.read(MAX_REPORT_BYTES + 1)
+              if len(raw) > MAX_REPORT_BYTES:
+                  raise ValueError('Relatorio excede 64 KiB')
+              report = json.loads(raw)
+              if not isinstance(report, dict):
+                  raise ValueError('Relatorio deve ser objeto JSON')
+              return report
+
+          def get_table(database, source, optional=False):
+              try:
+                  return glue.get_table(DatabaseName=database, Name=source)['Table']
+              except glue.exceptions.EntityNotFoundException:
+                  if not optional:
+                      raise
+                  return None
+
+          def check_time(context):
+              if context.get_remaining_time_in_millis() < 60000:
+                  raise TimeoutError('Publicacao Gold incompleta; evento sera repetido ou enviado para a fila de falhas')
+
+          def write_report(key, report):
+              s3.put_object(
+                  Bucket=os.environ['GOLD_BUCKET'], Key=key,
+                  ContentType='application/json',
+                  Body=json.dumps(report).encode('utf-8'))
+
+          def transform_imports(prefix, target, records, context):
+              check_time(context)
+              job = os.environ['GOLD_JOB_NAME']
+              run_id = glue.start_job_run(
+                  JobName=job, JobRunQueuingEnabled=True,
+                  Arguments={
+                      '--SOURCE_BUCKET': os.environ['SILVER_BUCKET'],
+                      '--SOURCE_KEY': prefix,
+                      '--TARGET_BUCKET': os.environ['GOLD_BUCKET'],
+                      '--TARGET_KEY': target,
+                      '--EXPECTED_RECORDS': str(records),
+                  })['JobRunId']
+              logger.info('Transformacao Comex iniciada no Glue: %s', run_id)
+              try:
+                  while True:
+                      check_time(context)
+                      run = glue.get_job_run(
+                          JobName=job, RunId=run_id, PredecessorsIncluded=False)['JobRun']
+                      state = run['JobRunState']
+                      if state == 'SUCCEEDED':
+                          return
+                      if state not in ('STARTING', 'RUNNING', 'WAITING', 'STOPPING'):
+                          raise RuntimeError(f"Transformacao Gold {run_id}: {state}: {run.get('ErrorMessage', '')}")
+                      time.sleep(5)
+              except TimeoutError:
+                  stopped = glue.batch_stop_job_run(JobName=job, JobRunIds=[run_id])
+                  if stopped.get('Errors'):
+                      logger.error('Falha ao interromper job Gold %s: %s', run_id, stopped['Errors'])
+                  raise
+
+          def publish(report_key, context):
+              silver, gold = os.environ['SILVER_BUCKET'], os.environ['GOLD_BUCKET']
+              report = read_report(silver, report_key)
+              if report.get('status') != 'PUBLISHED':
+                  logger.info('Relatorio ainda nao publicado no Silver: %s (%s)', report_key, report.get('status'))
+                  return {'Status': 'NOT_PUBLISHED'}
+              source, run_id = report.get('source'), report.get('run_id')
+              if source not in SOURCES or not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', run_id):
+                  raise ValueError('Fonte ou run_id invalido no relatorio Silver')
+              manifest_key = report.get('bronze_manifest')
+              if (not isinstance(manifest_key, str)
+                      or not manifest_key.startswith(f'_metadata/{source}/')
+                      or not manifest_key.endswith('.manifest.json')):
+                  raise ValueError('Manifesto Bronze invalido no relatorio Silver')
+              key = manifest_key[len('_metadata/'):-len('.manifest.json')]
+              if report_key != f'_metadata/{key}.report.json':
+                  raise ValueError('Chave do relatorio diverge do manifesto')
+              if type(report.get('accepted')) is not int or report['accepted'] <= 0:
+                  raise ValueError('Snapshot Silver sem contagem valida de registros')
+              prefix = key + '.parquet/'
+              silver_location = f's3://{silver}/{prefix}'
+              if report.get('location') != silver_location:
+                  raise ValueError('Localizacao Silver diverge do manifesto')
+              table = get_table(os.environ['SILVER_DATABASE'], source)
+              descriptor = table['StorageDescriptor']
+              def is_current(candidate):
+                  return (candidate.get('Parameters', {}).get('bronze_manifest') == manifest_key
+                          and candidate['StorageDescriptor']['Location'] == silver_location
+                          and candidate['StorageDescriptor']['Columns'] == descriptor['Columns'])
+              if not is_current(table):
+                  logger.info('Snapshot Silver superado; evento atrasado ignorado: %s', report_key)
+                  return {'Status': 'SUPERSEDED', 'Source': source}
+              if not descriptor.get('Columns') or descriptor.get('InputFormat') != 'org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat':
+                  raise ValueError('Tabela Silver sem schema Parquet valido')
+
+              gold_descriptor = copy.deepcopy(descriptor)
+              gold_prefix, gold_report_key = prefix, report_key
+              if source == 'comexstat':
+                  if any(column['Name'] == 'categoria' for column in descriptor['Columns']):
+                      raise ValueError('Schema Silver ja contem categoria; revisao da transformacao necessaria')
+                  revision = os.environ['GOLD_TRANSFORM_REVISION']
+                  gold_prefix = f'transformed/{revision}/{prefix}'
+                  gold_report_key = f'_metadata/transformed/{revision}/{key}.report.json'
+                  gold_descriptor['Columns'].append({'Name': 'categoria', 'Type': 'string'})
+              location = f's3://{gold}/{gold_prefix}'
+              gold_descriptor['Location'] = location
+              previous = get_table(os.environ['GOLD_DATABASE'], source, optional=True)
+              if (previous is not None
+                      and previous.get('Parameters', {}).get('silver_report') == report_key
+                      and previous['StorageDescriptor']['Location'] == location
+                      and previous['StorageDescriptor']['Columns'] == gold_descriptor['Columns']):
+                  publication = read_report(gold, gold_report_key)
+                  if (publication.get('status') not in ('READY_TO_PUBLISH', 'PUBLISHED')
+                          or publication.get('source') != source
+                          or publication.get('run_id') != run_id
+                          or publication.get('silver_report') != report_key
+                          or publication.get('location') != location
+                          or publication.get('records') != report['accepted']):
+                      raise ValueError('Relatorio Gold diverge do snapshot ja catalogado')
+                  if publication['status'] != 'PUBLISHED':
+                      publication['status'] = 'PUBLISHED'
+                      write_report(gold_report_key, publication)
+                  logger.info('Snapshot ja catalogado no Gold: %s', report_key)
+                  return {'Status': 'ALREADY_PUBLISHED', 'Source': source, 'Location': location}
+
+              files = []
+              for page in s3.get_paginator('list_objects_v2').paginate(Bucket=silver, Prefix=prefix):
+                  check_time(context)
+                  for item in page.get('Contents', []):
+                      if item['Key'].endswith('.parquet'):
+                          if item['Size'] <= 0:
+                              raise ValueError('Arquivo Parquet Silver vazio')
+                          files.append(item)
+              if not files:
+                  raise ValueError('Snapshot Silver sem arquivos Parquet')
+              if source == 'comexstat':
+                  transform_imports(prefix, gold_prefix, report['accepted'], context)
+                  files = []
+                  for page in s3.get_paginator('list_objects_v2').paginate(Bucket=gold, Prefix=gold_prefix):
+                      check_time(context)
+                      for item in page.get('Contents', []):
+                          if item['Key'].endswith('.parquet'):
+                              if item['Size'] <= 0:
+                                  raise ValueError('Arquivo Parquet Gold transformado vazio')
+                              files.append(item)
+                  if not files:
+                      raise ValueError('Glue concluiu sem arquivos Parquet Gold transformados')
+              else:
+                  for item in files:
+                      check_time(context)
+                      s3.copy({'Bucket': silver, 'Key': item['Key']}, gold, item['Key'])
+                      if s3.head_object(Bucket=gold, Key=item['Key'])['ContentLength'] != item['Size']:
+                          raise RuntimeError('Tamanho da copia Gold diverge do Silver')
+
+              check_time(context)
+              if not is_current(get_table(os.environ['SILVER_DATABASE'], source)):
+                  logger.info('Silver atualizado durante a publicacao; catalogo Gold anterior preservado: %s', report_key)
+                  return {'Status': 'SUPERSEDED', 'Source': source}
+              gold_table = {
+                  'Name': source, 'TableType': 'EXTERNAL_TABLE',
+                  'Parameters': {
+                      'classification': 'parquet', 'EXTERNAL': 'TRUE',
+                      'bronze_manifest': manifest_key, 'silver_report': report_key,
+                      'source_run_id': run_id, 'silver_location': silver_location,
+                      'gold_report': gold_report_key,
+                  },
+                  'StorageDescriptor': gold_descriptor,
+              }
+              publication = {
+                  'status': 'READY_TO_PUBLISH', 'source': source, 'run_id': run_id,
+                  'silver_report': report_key, 'location': location,
+                  'records': report['accepted'], 'files': len(files),
+                  'published_at': datetime.now(timezone.utc).isoformat(),
+              }
+              write_report(gold_report_key, publication)
+              if previous is None:
+                  glue.create_table(DatabaseName=os.environ['GOLD_DATABASE'], TableInput=gold_table)
+              else:
+                  glue.update_table(
+                      DatabaseName=os.environ['GOLD_DATABASE'], TableInput=gold_table, SkipArchive=True)
+              publication['status'] = 'PUBLISHED'
+              write_report(gold_report_key, publication)
+              logger.info('Gold publicado: %s (%s registros, %s arquivos)', location, report['accepted'], len(files))
+              return {'Status': 'PUBLISHED', 'Source': source, 'Location': location}
+
+          def sync_current(source, context):
+              if source not in SOURCES:
+                  raise ValueError('sync_current exige source=ipeadata ou comexstat')
+              table = get_table(os.environ['SILVER_DATABASE'], source)
+              manifest = table.get('Parameters', {}).get('bronze_manifest', '')
+              if not isinstance(manifest, str) or not manifest.endswith('.manifest.json'):
+                  raise ValueError('Tabela Silver sem manifesto de publicacao')
+              result = publish(manifest[:-len('.manifest.json')] + '.report.json', context)
+              if result.get('Source', source) != source:
+                  raise ValueError('Publicacao Gold retornou fonte diferente da solicitada')
+              return result
+
+          def lambda_handler(event, context):
+              custom = 'RequestType' in event
+              source = event.get('ResourceProperties', {}).get('Source') if custom else None
+              physical_id = event.get('PhysicalResourceId', f'{source}-gold-publication')
+              try:
+                  if custom:
+                      if event['RequestType'] == 'Delete':
+                          result = {}
+                      elif event['RequestType'] in ('Create', 'Update'):
+                          result = sync_current(source, context)
+                          if result['Status'] not in ('PUBLISHED', 'ALREADY_PUBLISHED'):
+                              raise RuntimeError(f"Publicacao inicial Gold nao concluida: {result['Status']}")
+                      else:
+                          raise ValueError('RequestType CloudFormation invalido')
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, result, physical_id)
+                      return result
+                  if event.get('action') == 'sync_current':
+                      return sync_current(event.get('source'), context)
+                  if event.get('source') != 'aws.s3' or event.get('detail-type') != 'Object Created':
+                      raise ValueError('Evento deve ser Object Created do S3 ou action=sync_current')
+                  detail = event['detail']
+                  if detail['bucket']['name'] != os.environ['SILVER_BUCKET']:
+                      raise ValueError('Evento nao pertence ao bucket Silver')
+                  key = detail['object']['key']
+                  if not key.startswith(('_metadata/ipeadata/', '_metadata/comexstat/')) or not key.endswith('.report.json'):
+                      logger.info('Objeto Silver fora dos relatorios de publicacao: %s', key)
+                      return {'Status': 'NOT_A_PUBLICATION'}
+                  return publish(key, context)
+              except Exception as error:
+                  logger.exception('Falha ao publicar Silver no Gold')
+                  if custom:
+                      cfnresponse.send(
+                          event, context, cfnresponse.FAILED, {}, physical_id, reason=str(error))
+                      return
+                  raise
+
+  GoldPublicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${GoldPublicationFunction}"
+      RetentionInDays: 14
+
+  GoldPublicationRetryPolicy:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref GoldPublicationFunction
+      Qualifier: '$LATEST'
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 21600
+
+  SilverPublicationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Relatorios Silver PUBLISHED; Comex e transformado no Glue antes de catalogar no Gold.
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket:
+            name: [!Ref SilverBucket]
+          object:
+            key:
+              - prefix: _metadata/ipeadata/
+              - prefix: _metadata/comexstat/
+      Targets:
+        - Arn: !GetAtt GoldPublicationFunction.Arn
+          Id: PublishGold
+          DeadLetterConfig:
+            Arn: !GetAtt GoldPublicationFailureQueue.Arn
+
+  GoldPublicationFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref GoldPublicationFailureQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GoldPublicationFailureQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt SilverPublicationRule.Arn
+
+  SilverPublicationRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GoldPublicationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SilverPublicationRule.Arn
+
   BronzeToSilverJob:
     Type: AWS::Glue::Job
     Properties:
@@ -559,7 +1056,12 @@ Resources:
 
   IpeaIngestionFunction:
     Type: AWS::Lambda::Function
-    DependsOn: EmptyBucketsOnDelete
+    DependsOn:
+      - EmptyBucketsOnDelete
+      - SilverPublicationRulePermission
+      - GoldPublicationRetryPolicy
+      - GoldPublicationLogGroup
+      - GoldPublicationFailureQueuePolicy
     Properties:
       Runtime: python3.12
       Handler: index.lambda_handler
@@ -843,6 +1345,33 @@ Resources:
       NcmCodes: !Join [',', !Ref ComexNcmCodes]
       ScriptRevision: !GetAtt GlueScript.ScriptSha256
 
+  InitialIpeaGoldPublication:
+    Type: Custom::GoldPublication
+    DependsOn:
+      - GoldPublicationRetryPolicy
+      - GoldPublicationLogGroup
+      - GoldPublicationFailureQueuePolicy
+    Properties:
+      ServiceToken: !GetAtt GoldPublicationFunction.Arn
+      ServiceTimeout: 3600
+      Source: ipeadata
+      Version: !Ref InitialLoadRevision
+      # Garante a ordem e repete a publicacao quando a carga Silver inicial muda.
+      # A Lambda usa o catalogo atual, inclusive em stacks com atualizacoes mensais.
+      SilverSnapshot: !GetAtt InitialIpeaIngestion.BronzeKey
+
+  InitialComexGoldPublication:
+    Type: Custom::GoldPublication
+    Condition: HasComex
+    DependsOn: InitialIpeaGoldPublication
+    Properties:
+      ServiceToken: !GetAtt GoldPublicationFunction.Arn
+      ServiceTimeout: 3600
+      Source: comexstat
+      Version: !Ref InitialLoadRevision
+      SilverSnapshot: !GetAtt InitialComexIngestion.BronzeKey
+      ScriptRevision: !GetAtt GoldGlueScript.ScriptSha256
+
   IpeaMonthlyRule:
     Type: AWS::Events::Rule
     DependsOn: InitialIpeaIngestion
@@ -975,9 +1504,41 @@ Outputs:
       Ref: SilverBucket
 
   GoldBucketName:
-    Description: Nome do bucket Gold para dados analiticos
+    Description: Bucket Gold; Ipeadata preservado e Comex transformado com categoria em Parquet, sem producao nacional.
     Value:
       Ref: GoldBucket
+
+  GoldPublicationFunctionName:
+    Description: Publica Gold inicialmente pela stack e depois por eventos Silver. Reprocessamento manual opcional com action=sync_current e source=comexstat.
+    Value: !Ref GoldPublicationFunction
+
+  SilverToGoldJobName:
+    Description: Job Glue de transformacao Comex; acrescenta categoria e preserva valores, tipos e contagem. Executar gera custos Glue.
+    Value: !Ref SilverToGoldJob
+
+  GoldCatalogDatabase:
+    Description: Selecione este database no Athena ou Grafana; tabelas ipeadata e comexstat surgem apos publicacao valida.
+    Value: !Ref GoldDatabase
+
+  GoldAthenaWorkGroupName:
+    Description: Workgroup para Athena e futuro datasource Grafana; limite de leitura de 1 GiB por consulta.
+    Value: !Ref GoldAthenaWorkGroup
+
+  AthenaResultsBucketName:
+    Description: Resultados Athena privados, criptografados e removidos apos 30 dias.
+    Value: !Ref AthenaResultsBucket
+
+  GoldPublicationFailureQueueUrl:
+    Description: Falhas de entrega ou publicacao apos retries; retenção de 14 dias. Consulte tambem os logs da Lambda.
+    Value: !Ref GoldPublicationFailureQueue
+
+  GoldIpeaSavedQueryId:
+    Description: Consulta salva de cambio no Athena; nao executada automaticamente.
+    Value: !Ref GoldIpeaQuery
+
+  GoldComexSavedQueryId:
+    Description: Consulta salva de importacoes por categoria no Athena; exige Comex transformado publicado.
+    Value: !Ref GoldComexQuery
 
   BronzeToSilverJobName:
     Description: Nome do job Glue acionado para novos arquivos CSV e JSON
@@ -1020,4 +1581,154 @@ Outputs:
       Fn::GetAtt:
         - LambdaUrl
         - FunctionUrl
+
+  # Links de validacao; requerem login na mesma conta AWS e permissoes de leitura.
+  StackEventsConsoleUrl:
+    Description: Eventos da stack; confirme as cargas iniciais Silver e Gold e investigue falhas.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudformation/home?region=${AWS::Region}#/stacks/events?stackId=${AWS::StackId}"
+
+  StackResourcesConsoleUrl:
+    Description: Recursos da stack e respectivos estados de criacao ou atualizacao.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudformation/home?region=${AWS::Region}#/stacks/resources?stackId=${AWS::StackId}"
+
+  BronzeBucketConsoleUrl:
+    Description: S3 Bronze; valide snapshots brutos e manifestos das fontes.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${BronzeBucket}?region=${AWS::Region}&tab=objects"
+
+  SilverBucketConsoleUrl:
+    Description: S3 Silver; confira arquivos Parquet de Ipeadata e Comex.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${SilverBucket}?region=${AWS::Region}&tab=objects"
+
+  GoldBucketConsoleUrl:
+    Description: S3 Gold; Comex transformado com categoria fica em transformed/.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${GoldBucket}?region=${AWS::Region}&tab=objects"
+
+  SilverReportsConsoleUrl:
+    Description: Relatorios Silver; confira PUBLISHED, accepted, rejected e location.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${SilverBucket}?region=${AWS::Region}&prefix=_metadata%2F&showversions=false"
+
+  GoldReportsConsoleUrl:
+    Description: Relatorios Gold; confirme PUBLISHED, records, files e location do snapshot catalogado.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${GoldBucket}?region=${AWS::Region}&prefix=_metadata%2F&showversions=false"
+
+  ArtifactsBucketConsoleUrl:
+    Description: Scripts Glue de Bronze-Silver e Silver-Gold versionados por SHA-256.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${ArtifactsBucket}?region=${AWS::Region}&tab=objects"
+
+  AthenaResultsBucketConsoleUrl:
+    Description: Arquivos de resultados das consultas Athena; confira criptografia e expiracao.
+    Value: !Sub "https://s3.console.aws.amazon.com/s3/buckets/${AthenaResultsBucket}?region=${AWS::Region}&tab=objects"
+
+  IngestionLambdaConsoleUrl:
+    Description: Lambda de ingestao Ipeadata/Comex; valide configuracao, execucoes e monitoramento.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${IpeaIngestionFunction}?tab=monitoring"
+
+  GoldPublicationLambdaConsoleUrl:
+    Description: Lambda de publicacao Gold; valide carga inicial, eventos Silver e transformacao Comex.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${GoldPublicationFunction}?tab=monitoring"
+
+  GlueStarterLambdaConsoleUrl:
+    Description: Lambda que inicia processamento Glue para uploads CSV/JSON no Bronze.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${GlueStarterFunction}?tab=monitoring"
+
+  UploadLambdaConsoleUrl:
+    Description: Lambda do endpoint de upload; investigue falhas ao salvar arquivos no Bronze.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${GenerateUploadUrlFunction}?tab=monitoring"
+
+  ScriptPublisherLambdaConsoleUrl:
+    Description: Lambda que publica os scripts Glue; investigue falhas de bootstrap da stack.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${ScriptPublisherFunction}?tab=monitoring"
+
+  BucketCleanupLambdaConsoleUrl:
+    Description: Lambda de limpeza; investigue falhas na exclusao da stack sem invoca-la manualmente.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/lambda/home?region=${AWS::Region}#/functions/${BucketCleanupFunction}?tab=monitoring"
+
+  # Logs V2 do CloudWatch usa $252F para representar barras no nome do log group.
+  IngestionLogsConsoleUrl:
+    Description: Logs da ingestao; confira fontes, registros coletados, snapshots e jobs Silver.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${IpeaIngestionFunction}"
+
+  GoldPublicationLogsConsoleUrl:
+    Description: Logs Gold; confira publicacao concluida, categoria, eventos repetidos e falhas.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${GoldPublicationFunction}"
+
+  GlueStarterLogsConsoleUrl:
+    Description: Logs de acionamento Glue para arquivos enviados ao Bronze.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${GlueStarterFunction}"
+
+  UploadLogsConsoleUrl:
+    Description: Logs do endpoint de upload para diagnosticar erros de entrada ou S3.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${GenerateUploadUrlFunction}"
+
+  ScriptPublisherLogsConsoleUrl:
+    Description: Logs de validacao e publicacao dos scripts Glue durante criacao ou atualizacao.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${ScriptPublisherFunction}"
+
+  BucketCleanupLogsConsoleUrl:
+    Description: Logs de limpeza dos buckets durante exclusao da stack.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws$252Flambda$252F${BucketCleanupFunction}"
+
+  BronzeToSilverJobConsoleUrl:
+    Description: Job Bronze-Silver; abra a aba Runs e confira SUCCEEDED e detalhes da execucao.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/gluestudio/home?region=${AWS::Region}#/editor/job/${BronzeToSilverJob}"
+
+  SilverToGoldJobConsoleUrl:
+    Description: Job Silver-Gold; abra a aba Runs e confira SUCCEEDED e transformacao de categoria.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/gluestudio/home?region=${AWS::Region}#/editor/job/${SilverToGoldJob}"
+
+  GlueOutputLogsConsoleUrl:
+    Description: Logs de saida dos jobs Glue; selecione o stream do JobRunId desejado.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws-glue$252Fjobs$252Foutput"
+
+  GlueErrorLogsConsoleUrl:
+    Description: Logs de erros dos jobs Glue; investigue schemas, contagens e acesso ao S3.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/$252Faws-glue$252Fjobs$252Ferror"
+
+  SilverCatalogConsoleUrl:
+    Description: Database Glue Silver; confira tabelas, tipos e localizacao do snapshot atual.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/glue/home?region=${AWS::Region}#/v2/data-catalog/databases/${SilverDatabase}"
+
+  GoldCatalogConsoleUrl:
+    Description: Database Glue Gold; confira categoria string em comexstat e location apontando ao Gold.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/glue/home?region=${AWS::Region}#/v2/data-catalog/databases/${GoldDatabase}"
+
+  AthenaQueryEditorConsoleUrl:
+    Description: Editor Athena; selecione GoldCatalogDatabase e GoldAthenaWorkGroupName e abra as consultas salvas.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/athena/home?region=${AWS::Region}#/query-editor"
+
+  AthenaWorkGroupsConsoleUrl:
+    Description: Workgroups Athena; selecione GoldAthenaWorkGroupName para conferir limite, resultados e criptografia.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/athena/home?region=${AWS::Region}#/workgroups"
+
+  GoldFailureQueueConsoleUrl:
+    Description: Fila de falhas Gold; inspecione mensagens de eventos nao entregues ou publicacoes que esgotaram retries.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/sqs/v3/home?region=${AWS::Region}#/queues/https%3A%2F%2Fsqs.${AWS::Region}.${AWS::URLSuffix}%2F${AWS::AccountId}%2F${GoldPublicationFailureQueue.QueueName}"
+
+  MonthlyIngestionRuleConsoleUrl:
+    Description: Regra EventBridge mensal; confira agendamento, estado e targets Ipeadata/Comex.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/events/home?region=${AWS::Region}#/rules/default/${IpeaMonthlyRule}"
+
+  BronzeUploadRuleConsoleUrl:
+    Description: Regra EventBridge de uploads CSV/JSON no Bronze; confira eventos e target GlueStarter.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/events/home?region=${AWS::Region}#/rules/default/${BronzeUploadRule}"
+
+  SilverPublicationRuleConsoleUrl:
+    Description: Regra EventBridge Silver-Gold; confira bucket, prefixos de relatorios, target e fila de falhas.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/events/home?region=${AWS::Region}#/rules/default/${SilverPublicationRule}"
+
+  CloudWatchMetricsConsoleUrl:
+    Description: Metricas; filtre CodeTracker/DataLake, AWS/Lambda e AWS/Athena para validar erros e execucoes.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#metricsV2"
+
+  LabRolePermissionsConsoleUrl:
+    Description: Permissoes da LabRole; confira acesso S3, Glue, CloudWatch e envio para SQS. Consultas Athena exigem acesso do usuario.
+    Value: "https://console.aws.amazon.com/iam/home#/roles/details/LabRole"
+
+  IpeadataSourceApiUrl:
+    Description: Fonte publica de cambio BM_ERV usada pela ingestao; valide disponibilidade e registros.
+    Value: "https://www.ipeadata.gov.br/api/odata4/ValoresSerie(SERCODIGO='BM_ERV')"
+
+  ComexAvailabilityApiUrl:
+    Description: Endpoint publico usado pela ingestao para confirmar o ultimo periodo Comex disponivel.
+    Value: "https://api-comexstat.mdic.gov.br/general/dates/updated"
 ...

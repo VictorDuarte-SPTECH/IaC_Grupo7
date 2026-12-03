@@ -2,10 +2,12 @@
 
 import base64
 import collections
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -151,6 +153,13 @@ class SwarmConfigurationTests(unittest.TestCase):
     def test_userdata_fits_after_realistic_and_long_parameter_substitution(self):
         parameters = {
             "AWS::StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/" + "s" * 128 + "/00000000-0000-0000-0000-000000000000",
+            "AWS::StackName": "s" * 128,
+            "BootstrapSignalHandle": (
+                "https://cloudformation-waitcondition-us-east-1.s3.amazonaws.com/"
+                + "s" * 128 + "/BootstrapSignalHandle?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+                + "&X-Amz-Credential=" + "c" * 120 + "&X-Amz-Signature=" + "s" * 64
+                + "&X-Amz-Security-Token=" + "t" * 256
+            ),
             "EnvironmentName": "e" * 25,
             "DockerHubNamespace": "n" * 30,
             "ApplicationImageTag": "t" * 128,
@@ -162,6 +171,7 @@ class SwarmConfigurationTests(unittest.TestCase):
             "JwtSecret": "j" * 128,
             "EtiquetaEmailDestinatario": "recipient" + "m" * 200 + "@example.com",
             "BackupArchiveBucket": "b" * 63,
+            "BackupArchiveCleanup": "backup-cleanup-" + "b" * 63,
             "BackupGpgSecret": "arn:aws:secretsmanager:us-east-1:123456789012:secret:" + "s" * 64,
         }
         for enabled in ("true", "false"):
@@ -176,6 +186,27 @@ class SwarmConfigurationTests(unittest.TestCase):
         self.assertIn('["WorkerSetupScript"]', manager)
         self.assertNotIn("WORKERS_READY=false", manager)
         self.assertIn("bash -n /usr/local/sbin/label-swarm-workers", manager)
+
+    def test_manager_metadata_download_writes_all_bootstrap_files(self):
+        manager = self.script("SwarmManagerInstance")
+        code = manager.split("| python3 -c 'import json, sys; from pathlib import Path\n", 1)[1]
+        code = "import json, sys; from pathlib import Path\n" + code.split("'\nbash -n", 1)[0]
+        metadata = self.renderer.render(self.template["Resources"]["SwarmManagerInstance"]["Metadata"])
+        targets = {
+            "/opt/codetracker/stack.yml": "StackCompose",
+            "/usr/local/sbin/label-swarm-workers": "WorkerSetupScript",
+            "/etc/systemd/system/label-swarm-workers.service": "WorkerSetupUnit",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for path, key in targets.items():
+                code = code.replace(path, (Path(directory) / key).as_posix())
+            result = subprocess.run(
+                [sys.executable, "-c", code], input=json.dumps(metadata),
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for key in targets.values():
+                self.assertEqual((Path(directory) / key).read_text(encoding="utf-8"), metadata[key])
 
     def test_only_backends_start_persistent_brokers_before_joining(self):
         for name, resource in self.template["Resources"].items():

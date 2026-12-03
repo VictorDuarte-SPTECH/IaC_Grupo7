@@ -13,7 +13,7 @@ param(
     [string]$Email = 'admin@teste.com',
 
     [Parameter(ParameterSetName = 'Executar')]
-    [ValidateSet('todos', '2', '20', '100')]
+    [ValidateSet('todos', '2', '100', '500')]
     [string]$Grupo = 'todos',
 
     [Parameter(ParameterSetName = 'Executar')]
@@ -80,7 +80,7 @@ function New-Resumo {
 if ($PSCmdlet.ParameterSetName -eq 'Relatorio') {
     $ArquivoJtl = (Resolve-Path -LiteralPath $ArquivoJtl).Path
 } else {
-    $rampaMaxima = switch ($Grupo) { '2' { 2 } '20' { 20 } default { 60 } }
+    $rampaMaxima = switch ($Grupo) { '2' { 2 } default { 60 } }
     if ($DuracaoSegundos -le $rampaMaxima) {
         throw "DuracaoSegundos deve ser maior que a rampa de $rampaMaxima segundos."
     }
@@ -185,7 +185,7 @@ $amostras = @(foreach ($registro in $linhas) {
         throw "Amostra invalida na linha $linha do JTL."
     }
     if ($registro.success -eq 'false') { $falhasTotais++ }
-    if ($registro.label -match '^(G[123] - (?:2|20|100) usuarios) :: (.+)$') {
+    if ($registro.label -match '^(G[123] - (?:2|20|100|500) usuarios) :: (.+)$') {
         [pscustomobject]@{
             Grupo = $Matches[1]; Endpoint = $Matches[2]
             Inicio = $inicio; Fim = $inicio + $tempo
