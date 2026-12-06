@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if ! command -v python3 >/dev/null && command -v py >/dev/null; then
+  python3() { py -3 "$@"; }
+  export -f python3
+fi
+
 test_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 template="$test_dir/../cloudformationCodeTracker.yaml"
 helper=$(awk '/^      Script: \|/ { extracting = 1; next } extracting && /^Resources:/ { exit } extracting { sub(/^        /, ""); sub(/\r$/, ""); print }' "$template")
@@ -123,6 +128,7 @@ run_manager_case() {
         '        if [[ "$CASE_MODE" == backend-short ]]; then printf "codetracker_backend 2/4 (max 2 per node)\n"; else printf "codetracker_backend 4/4 (max 2 per node)\n"; fi' \
         '        printf "codetracker_frontend 2/2 (max 1 per node)\n"' \
         '        if [[ "$CASE_MODE" == etiquetas-short ]]; then printf "codetracker_etiquetas 1/2 (max 1 per node)\n"; else printf "codetracker_etiquetas 2/2 (max 1 per node)\n"; fi' \
+        '        if [[ "$CASE_MODE" == redis-short ]]; then printf "codetracker_redis 1/2\n"; else printf "codetracker_redis 2/2\n"; fi' \
         '      else printf "SERVICE_LIST\n"; fi ;;' \
         '    "run --rm") return 1 ;;' \
         '    "stack deploy") : ;;' \
@@ -139,6 +145,9 @@ run_manager_case() {
         '  esac' \
         '}' \
         'aws() {' \
+        '  if [[ "$1 $2" == "cloudformation describe-stack-resource" ]]; then' \
+        '    if [[ "$CASE_MODE" == grafana-failure ]]; then printf '\''{"GrafanaInstaller":"exit 1"}'\''; else printf '\''{"GrafanaInstaller":":"}'\''; fi; return' \
+        '  fi' \
         '  if [[ "$1 $2" == "ssm get-parameter" ]]; then printf "%s\n" '\''${AWS::StackId}'\''; return; fi' \
         '  if [[ "$1 $2" == "cloudformation signal-resource" ]]; then printf "SIGNAL=%s\n" "${*: -1}"; return; fi' \
         '  return 1' \
@@ -157,7 +166,7 @@ run_manager_case() {
       [[ "$exit_status" != 0 && "$output" == *SIGNAL=FAILURE* ]]
       [[ "$output" == *'workers previstos nao ficaram prontos'* && "$output" != *SIGNAL=SUCCESS* ]]
       ;;
-    api-failure|backend-short|etiquetas-short)
+    api-failure|backend-short|etiquetas-short|redis-short|grafana-failure)
       [[ "$exit_status" != 0 && "$output" == *SIGNAL=FAILURE* ]]
       [[ "$output" != *SIGNAL=SUCCESS* ]]
       ;;
@@ -170,7 +179,46 @@ run_manager_case workers-timeout
 run_manager_case api-failure
 run_manager_case backend-short
 run_manager_case etiquetas-short
+run_manager_case redis-short
+run_manager_case grafana-failure
 run_manager_case backend-timeout
+
+grafana_installer=$(awk '
+  { sub(/\r$/, "") }
+  /^      GrafanaInstaller: \|/ { extracting = 1; next }
+  extracting && /^      StackCompose:/ { exit }
+  extracting { sub(/^        /, ""); print }
+' "$template")
+printf '%s\n' "$grafana_installer" | bash -n
+for scenario in fresh existing unhealthy; do
+  exit_status=0
+  output=$(
+    {
+      printf '%s\n' \
+        'chown() { :; }' \
+        'chmod() { :; }' \
+        'sleep() { :; }' \
+        'docker() {' \
+        '  case "$1 $2" in' \
+        '    "container inspect") [[ "$CASE_MODE" == existing ]] ;;' \
+        '    "start codetracker-grafana") printf "GRAFANA_REUSED\n" ;;' \
+        '    "volume create") : ;;' \
+        '    "run --rm") : ;;' \
+        '    "run --detach") printf "GRAFANA_CREATED\n" ;;' \
+        '    "inspect --format") if [[ "$CASE_MODE" == unhealthy ]]; then printf unhealthy; else printf healthy; fi ;;' \
+        '    *) return 1 ;;' \
+        '  esac' \
+        '}'
+      printf '%s\n' "$grafana_installer"
+    } | CASE_MODE="$scenario" bash 2>&1
+  ) || exit_status=$?
+  case "$scenario" in
+    fresh) [[ "$exit_status" == 0 && "$output" == *GRAFANA_CREATED* ]] ;;
+    existing) [[ "$exit_status" == 0 && "$output" == *GRAFANA_REUSED* && "$output" != *GRAFANA_CREATED* ]] ;;
+    unhealthy) [[ "$exit_status" != 0 && "$output" == *'Grafana no manager nao ficou saudavel'* ]] ;;
+  esac
+  printf 'PASS: grafana %s\n' "$scenario"
+done
 
 run_broker_case() {
   local resource="$1" scenario="$2" broker_script output exit_status=0

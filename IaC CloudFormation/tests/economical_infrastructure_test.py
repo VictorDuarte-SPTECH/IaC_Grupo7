@@ -49,7 +49,7 @@ class EconomicalInfrastructureTests(unittest.TestCase):
 
     def test_all_services_persist_and_only_frontend_is_public(self):
         services = self.compose["services"]
-        self.assertEqual(set(services), {"mysql", "rabbitmq", "backend", "etiquetas", "frontend"})
+        self.assertEqual(set(services), {"mysql", "rabbitmq", "redis", "backend", "etiquetas", "frontend"})
         for name, service in services.items():
             self.assertEqual(service["restart"], "unless-stopped")
             if name != "frontend":
@@ -67,6 +67,37 @@ class EconomicalInfrastructureTests(unittest.TestCase):
         self.assertIn("chmod 0755 init", self.script)
         self.assertIn("chmod 0444 secrets/DB_PASSWORD", self.script)
         self.assertIn("swapon /swapfile", self.script)
+
+    def test_backend_waits_for_private_disposable_redis(self):
+        backend = self.compose["services"]["backend"]
+        redis = self.compose["services"]["redis"]
+        self.assertEqual(backend["environment"]["CACHE_HOST"], "redis")
+        self.assertEqual(backend["environment"]["CACHE_PORT"], "6379")
+        self.assertEqual(backend["depends_on"]["redis"]["condition"], "service_healthy")
+        self.assertNotIn("ports", redis)
+        self.assertNotIn("volumes", redis)
+        self.assertEqual(redis["healthcheck"]["test"][0], "CMD-SHELL")
+        self.assertIn('test "$$(redis-cli ping)" = PONG', redis["healthcheck"]["test"])
+        self.assertIn("--maxmemory", redis["command"])
+        self.assertIn("64mb", redis["command"])
+        self.assertIn("allkeys-lru", redis["command"])
+        self.assertIn("--wait-timeout 900 mysql rabbitmq redis", self.script)
+        total_mib = sum(int(service["mem_limit"].removesuffix("m"))
+                        for service in self.compose["services"].values())
+        self.assertLessEqual(total_mib, 2048 - 320)
+        self.assertFalse(any("grafana" in name.lower() for name in self.compose["services"]))
+
+    def test_smtp_secret_mount_matches_each_application_image(self):
+        backend = self.compose["services"]["backend"]
+        etiquetas = self.compose["services"]["etiquetas"]
+        self.assertEqual(backend["environment"]["MAIL_USERNAME"],
+                         etiquetas["environment"]["SPRING_MAIL_USERNAME"])
+        self.assertIn("MAIL_PASSWORD", backend["secrets"])
+        self.assertIn({"source": "MAIL_PASSWORD", "target": "SPRING_MAIL_PASSWORD"},
+                      etiquetas["secrets"])
+        self.assertNotIn("MAIL_USERNAME", etiquetas["environment"])
+        self.assertEqual(self.compose["secrets"]["MAIL_PASSWORD"]["file"], "./secrets/MAIL_PASSWORD")
+        self.assertIn("secrets/MAIL_PASSWORD", self.script)
 
     def test_bootstrap_bash_syntax(self):
         with tempfile.TemporaryDirectory() as directory:

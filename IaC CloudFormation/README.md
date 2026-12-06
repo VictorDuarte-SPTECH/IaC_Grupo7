@@ -190,11 +190,24 @@ custos. Nao ha agendamento automatico para desligar esta stack.
 
 O template `cloudformationCodeTracker-economica.yaml` e uma alternativa para
 demonstracao/baixo trafego; **nao substitui nem altera o template principal**.
-Concentra MySQL, RabbitMQ, backend, etiquetas e frontend em uma unica
+Concentra MySQL, RabbitMQ, Redis, backend, etiquetas e frontend em uma unica
 `t3a.small` x86 (2 vCPU, 2 GiB), com Docker Compose, disco gp3 de 20 GB e
 swap de 2 GiB. Remove ALB, NAT, bastion, manager Swarm, segunda AZ, replicas,
 DNS privado, backup e failover. Mantem somente HTTP publico e SSH do CIDR
-administrativo; MySQL, RabbitMQ e APIs ficam na rede Docker.
+administrativo; MySQL, RabbitMQ, Redis e APIs ficam na rede Docker.
+Nao inclui Grafana.
+
+As tres imagens da aplicacao usam `v1.0.3`. O backend conecta ao Redis
+`ericksptech/redis_grupo07:v1.0` por `CACHE_HOST=redis` e `CACHE_PORT=6379`,
+e aguarda seu healthcheck antes de iniciar. A porta Redis nao e publicada.
+Para caber no host economico, o Redis tem limite de 128 MiB, dados limitados
+a 64 MiB e politica `allkeys-lru`, sem AOF, snapshots ou volume persistente.
+Seu cache e perdido em reinicios; o MySQL continua sendo a fonte dos dados.
+Os seis limites de memoria somam 1728 MiB, deixando aproximadamente 320 MiB
+para SO e Docker na instancia de 2 GiB; isso nao garante capacidade sob carga.
+O SMTP de etiquetas usa `SPRING_MAIL_USERNAME` e recebe o mesmo arquivo
+de senha do backend montado como `SPRING_MAIL_PASSWORD`, sem incluir
+credenciais nas imagens.
 
 Os limites de memoria/heap e o swap permitem uma configuracao enxuta, mas
 **nao houve validacao de carga nem deploy desta alternativa**. Pode haver
@@ -268,7 +281,7 @@ JSONs brutos do c3x e detalhamento dos ajustes. Para um mes de 30 dias em
 | Stack | Base mensal estimada (USD) |
 | --- | ---: |
 | Atual: oito EC2, dois NATs e ALB | 187.69 |
-| Economica: uma EC2 com os cinco servicos | 13.02 |
+| Economica: uma EC2 com os seis servicos | 13.02 |
 
 Economia aproximada de **93.06% (USD 174.67/mes)**. Sao valores base, sem
 trafego, processamento NAT, LCUs, logs, backups, impostos ou creditos.
@@ -487,6 +500,7 @@ Schemas, qualidade e catalogacao:
 O template `cloudformationCodeTracker.yaml` instala Docker nas VMs da
 aplicacao, MySQL principal na AZ2 e MySQL de recuperacao na AZ1. As EC2
 exclusivas do RabbitMQ foram removidas: cada worker backend executa seu broker local.
+Cada worker backend tambem executa um Redis local, gerenciado pelo Swarm.
 A copia do banco a cada 12 horas e o
 failover para AZ1 sao automaticos. O unico manager, na AZ1, inicializa o
 cluster e fica em `Drain`. O manager AZ2 foi retirado para teste.
@@ -495,9 +509,9 @@ labels e executa `docker stack deploy`.
 
 | Funcao | AZ1 | AZ2 |
 | --- | --- | --- |
-| Manager Swarm | 1, `Drain`, subnet web privada | 0 |
+| Manager Swarm | 1, `Drain`, subnet web privada, com Grafana local | 0 |
 | Worker web | 1 frontend | 1 frontend |
-| Worker backend (`t3.medium`) | 2 replicas backend + 1 etiquetas + 1 RabbitMQ | 2 replicas backend + 1 etiquetas + 1 RabbitMQ |
+| Worker backend (`t3.medium`) | 2 replicas backend + 1 etiquetas + 1 RabbitMQ + 1 Redis | 2 replicas backend + 1 etiquetas + 1 RabbitMQ + 1 Redis |
 | MySQL | 1 standby | 1 principal |
 | Bastion | 1 | 0 |
 
@@ -505,8 +519,9 @@ Total padrao: **8 EC2, cinco nos Swarm (um manager e quatro workers)** e oito
 containers da aplicacao (dois frontend, quatro backend e dois etiquetas).
 Os dois brokers sao containers Docker locais adicionais, fora da stack Swarm,
 com volume nomeado `rabbitmq-data`; nao sao tarefas agendadas pelo Swarm.
-Cada backend tem quatro containers: dois backend, um etiquetas e um RabbitMQ.
-O total e dez containers, incluindo os dois brokers. Nao existem mais workers
+Cada backend tem cinco containers: dois backend, um etiquetas, um RabbitMQ e um Redis.
+O total e treze containers, incluindo os dois brokers, os dois caches e o Grafana.
+Nao existem mais workers
 `tier=rabbitmq` nem parametro de ativacao das EC2 exclusivas.
 Ha duas AZs na mesma regiao AWS, nao duas regioes.
 
@@ -518,8 +533,8 @@ somente `PrivateSshSecurityGroup` e `SwarmSecurityGroup`, sem IP publico nem
 | --- | --- | --- | --- |
 | Web AZ1 | `10.0.0.64/28` | Frontend e manager AZ1 | 9 |
 | Web AZ2 | `10.0.0.80/28` | Frontend | 10 |
-| Backend AZ1 | `10.0.0.96/28` | Backend/etiquetas/RabbitMQ e MySQL standby | 9 |
-| Backend AZ2 | `10.0.0.112/28` | Backend/etiquetas/RabbitMQ e MySQL principal | 9 |
+| Backend AZ1 | `10.0.0.96/28` | Backend/etiquetas/RabbitMQ/Redis e MySQL standby | 9 |
+| Backend AZ2 | `10.0.0.112/28` | Backend/etiquetas/RabbitMQ/Redis e MySQL principal | 9 |
 
 Cada `/28` tem 11 IPs utilizaveis apos as reservas AWS. Essa contagem considera
 somente as EC2 previstas; IPs individuais continuam atribuidos pela AWS.
@@ -561,7 +576,7 @@ O painel e os alertas sao uma segunda stack opcional, descrita no passo 4.
    Em laboratorios, inicie a sessao do laboratorio antes de abrir o console.
    Confira cotas e permissoes para oito EC2: quatro `t3.micro` (dois bancos e
    dois frontends), duas `t3.small` (bastion e manager) e duas `t3.medium`
-   (backends compartilhados com etiquetas e RabbitMQ), dois NAT Gateways,
+   (backends compartilhados com etiquetas, RabbitMQ e Redis), dois NAT Gateways,
    tres Elastic IPs, ALB, VPC, EBS, SSM, Route 53 e CloudFormation.
 5. Em EC2 > Key pairs, crie ou selecione um par de chaves na mesma regiao.
    Guarde o arquivo privado `.pem`: ele sera usado no acesso pelo bastion.
@@ -576,7 +591,7 @@ O painel e os alertas sao uma segunda stack opcional, descrita no passo 4.
 
 **Atencao:** os recursos geram custos enquanto existirem, inclusive sem
 acessos. As VMs backend usam `t3.medium` (4 GiB) e compartilham recursos com
-etiquetas e RabbitMQ; confirme capacidade com teste de carga e metricas.
+etiquetas, RabbitMQ e Redis; confirme capacidade com teste de carga e metricas.
 Use dados de laboratorio: o template usa HTTP, importa dados de demonstracao
 e inclui segredos no UserData, conforme as limitacoes ao final.
 
@@ -589,7 +604,7 @@ Com Docker em execucao, execute:
 bash IaC_Grupo7/publicar-dockerhub.sh guilhermebarros297 <nova-tag>
 ```
 
-O template usa por padrao as imagens ja publicadas como `v1.0.1` no namespace
+O template usa por padrao as imagens ja publicadas como `v1.0.3` no namespace
 `guilhermebarros297` (backend, etiquetas e frontend). Confira as tres tags no
 Docker Hub antes do deploy. Elas precisam ser publicas e Linux amd64. O
 frontend usa `/api` em producao, nao `localhost:8080`.
@@ -599,12 +614,48 @@ Para publicar outra versao, use o comando acima com uma tag nova e configure
 Hub, constroi e publica as tres imagens. Nao inclua senhas ou a chave JWT nas
 imagens: elas sao fornecidas na criacao da stack.
 
+### Redis na mesma EC2 do backend
+
+A imagem do cache e `ericksptech/redis_grupo07:v1.0`, Linux amd64.
+O servico `redis` usa `deploy.mode: global` com a restricao
+`node.labels.tier == backend`: existe uma tarefa por worker backend, nenhuma
+nos frontends ou no manager. Nao cria EC2 adicionais.
+
+O Swarm preenche `CACHE_HOST={{.Node.Hostname}}` ao iniciar cada tarefa do
+backend. `extra_hosts` resolve `backend-az1` e `backend-az2` para os IPs privados
+das respectivas EC2. A porta Redis 6379 e publicada com `mode: host`, sem routing
+mesh. Assim, as duas replicas Java de cada worker conectam ao Redis daquele
+mesmo worker, sem usar o VIP Redis nem balanceamento entre zonas.
+Nao substitua `CACHE_HOST` por `redis`, pois isso permitiria acesso ao cache
+de outro worker.
+
+Somente backend e Redis participam da rede overlay `cache`. Ela nao usa
+`internal: true`, pois o acesso depende da porta publicada no host.
+Nao ha regra de entrada 6379 nos security groups nem Redis com IP publico.
+A imagem nao exige senha Redis; mantenha essa porta inacessivel externamente.
+O healthcheck exige `redis-cli ping` retornando `PONG`, e a validacao inicial
+do manager tambem exige as duas tarefas Redis prontas.
+
+Cada Redis tem limite de container de 256 MiB. A imagem limita os dados a
+100 MiB, usa `allkeys-lru` e desabilita AOF e snapshots: o cache e descartavel,
+sem volume persistente. Reiniciar/substituir o cache ou perder uma AZ nao
+perde dados do MySQL, mas causa cache frio. Os dois caches nao replicam nem
+sincronizam invalidacoes; o `CacheConfig` do backend publicado configura TTL
+de um minuto, e consultas em AZs diferentes podem observar valores distintos
+durante esse intervalo. Nao use esses caches locais como armazenamento de
+sessoes ou de estado que precise de consistencia entre as zonas.
+
+As imagens `v1.0.3` recebem os segredos na execucao: backend usa `JWT_SECRET`,
+`MAIL_USERNAME` e o secret `MAIL_PASSWORD`; etiquetas usa `SPRING_MAIL_USERNAME`
+e o secret `SPRING_MAIL_PASSWORD`. O template monta os arquivos dos secrets
+com esses nomes e os importa por `configtree:/run/secrets/`.
+
 ## 2. Criar uma stack nova
 
-No console, os parametros do template principal sao organizados em oito
+No console, os parametros do template principal sao organizados em nove
 grupos pelo recurso padrao `AWS::CloudFormation::Interface`: ambiente e
 acesso, capacidade e sistema operacional, imagens, MySQL, autenticacao,
-RabbitMQ, e-mail/etiquetas e backup. Os nomes/titulos dos parametros,
+RabbitMQ, e-mail/etiquetas, backup e Grafana privado. Os nomes/titulos dos parametros,
 descricoes, valores padrao e validacoes permanecem inalterados.
 O agrupamento afeta somente a apresentacao no console, nao os comandos CLI.
 
@@ -616,6 +667,11 @@ reexecutado. Planeje migracao e backup do banco, das filas e dos volumes
 antes de substituir o ambiente; nao exclua a stack com dados a preservar.
 Se os ambientes coexistirem, use outro `EnvironmentName` para evitar colisao
 dos parametros SSM. Nenhuma migracao automatica de mensagens foi adicionada.
+Isso tambem vale para esta integracao Redis: atualizar o Metadata no
+CloudFormation nao atualiza automaticamente os arquivos ja baixados em
+`/opt/codetracker/stack.yml` e `/usr/local/sbin/label-swarm-workers` no manager.
+Prefira uma stack nova para o laboratorio; em uma stack existente, planeje
+a atualizacao desses arquivos e o redeploy, preservando os secrets e os dados.
 
 **RabbitMQ consolidado nos backends:** `EnableRabbitMq` nao existe mais.
 `RabbitMqPassword` volta a ser obrigatorio, com ao menos 12 caracteres.
@@ -651,7 +707,9 @@ Parametros a preencher:
 - `EnvironmentName`: `lamar-auto-pecas`, ou outro prefixo exclusivo para
   esta implantacao, com ate 25 caracteres, letras, numeros e hifens.
 - `DockerHubNamespace`: `guilhermebarros297`.
-- `ApplicationImageTag`: `v1.0.1` para as tres imagens publicadas.
+- `ApplicationImageTag`: `v1.0.3` para as tres imagens publicadas.
+- `GrafanaAdminPassword`: senha inicial de 12 a 128 caracteres para o usuario
+  `admin` do Grafana. Use uma senha diferente das demais; nao ha senha padrao.
 - `KeyName`: um par de chaves EC2 existente na regiao.
 - `InstanceProfileName`: um perfil IAM existente, por exemplo `LabInstanceProfile`.
 - `UbuntuAmiId`: mantenha o parametro SSM padrao do Ubuntu 24.04 amd64,
@@ -700,8 +758,9 @@ Parametros a preencher:
 - `InstanceType`: `t3.small` por padrao, somente manager e bastion.
 - `BackendInstanceType`: `t3.medium` por padrao, nos dois workers backend.
   Cada VM tem 4 GiB de RAM e duas vCPUs. Hospeda duas replicas Java de 768 MiB,
-  um etiquetas de 512 MiB e um RabbitMQ com limite de 1 GiB. Os limites somam
-  3 GiB, deixando aproximadamente 1 GiB para SO e Docker; valide sob carga.
+  um etiquetas de 512 MiB, um RabbitMQ com limite de 1 GiB e um Redis de 256 MiB.
+  Os limites somam 3,25 GiB, deixando aproximadamente 768 MiB para SO e Docker;
+  valide sob carga.
   O watermark de memoria do RabbitMQ e 512 MiB, abaixo do limite do container.
   Pressao de memoria pode bloquear produtores; nao e garantia contra OOM ou
   falta de disco. Mais containers nao aumentam a capacidade de CPU da instancia.
@@ -752,7 +811,8 @@ do manager tem prazo de ate 60 minutos a partir da criacao de cada recurso.
 Uma EC2 em estado `running` nao significa que a aplicacao esta pronta.
 
 O processo e automatico: instala Docker, forma o Swarm, prepara MySQL e
-RabbitMQ nos backends, importa o banco e publica os servicos. Nao execute `docker compose up`
+RabbitMQ nos backends, importa o banco e publica os servicos, incluindo Redis.
+Nao execute `docker compose up`
 nem `docker swarm init` manualmente nas VMs.
 
 Se houver `CREATE_FAILED` ou `ROLLBACK_IN_PROGRESS`, localize na aba Events
@@ -827,6 +887,7 @@ O bootstrap do manager sinaliza a `WaitCondition` assim que termina a
 configuracao inicial e inicia o verificador do Swarm em segundo plano. A
 `CreationPolicy` do `SwarmManagerInstance` continua pendente ate o manager
 verificar os workers, as replicas e as respostas HTTP da aplicacao. O manager
+exige tambem Redis `2/2`, com uma tarefa por backend. O manager
 aguarda ate 10 minutos pelos quatro workers antes de sinalizar falha.
 Depois, aguarda ate 15 minutos pelo banco
 e pela primeira copia na AZ1, e 15 minutos pelas replicas e respostas HTTP.
@@ -862,15 +923,17 @@ sudo docker node ls
 sudo docker service ls
 sudo docker service ps codetracker_backend --filter desired-state=running
 sudo docker service ps codetracker_etiquetas --filter desired-state=running
+sudo docker service ps codetracker_redis --filter desired-state=running
 sudo docker service inspect codetracker_backend --format '{{.Spec.EndpointSpec.Mode}}'
 ```
 
 Devem aparecer cinco nos no Swarm: um manager AZ1 em `Ready`/`Drain`
 e `Leader`, e quatro workers
 em `Ready`/`Active`. Os servicos devem mostrar backend `4/4`, frontend `2/2`
-e etiquetas `2/2`. Na lista de tarefas do backend, confira duas em
+etiquetas `2/2` e Redis `2/2`. Na lista de tarefas do backend, confira duas em
 `backend-az1` e duas em `backend-az2`; o modo de endpoint deve ser `vip`.
 Etiquetas deve ter uma tarefa em `backend-az1` e outra em `backend-az2`.
+Redis tambem deve ter uma tarefa em cada um desses dois workers.
 Em cada backend, `sudo docker ps` tambem deve mostrar o broker local saudavel;
 ele nao aparece em `docker service ls`, pois esta fora da stack Swarm.
 O limite de uma replica por no impede concentrar ambas no host sobrevivente;
@@ -887,17 +950,19 @@ Backend -> database.<EnvironmentName>.internal:3306 -> MySQL AZ2
                                                        -> AZ1 apos failover
 MySQL AZ2 -> dump automatico a cada 12h -> MySQL AZ1 (somente leitura)
 Backend -> IP privado do backend AZ1 ou AZ2 :5672 -> RabbitMQ local (brokers independentes)
+Backend -> IP privado da mesma EC2 :6379 -> Redis local (um cache independente por worker)
 Etiquetas -> backend :8080 na rede overlay
 ```
 
 Ha duas replicas de frontend, uma por VM web, quatro de backend, duas por VM
-backend, duas de etiquetas e dois brokers locais, um de cada por VM backend. O Nginx do frontend encaminha
+backend, duas de etiquetas, dois Redis e dois brokers locais, um cache e um broker por VM backend. O Nginx do frontend encaminha
 cada requisicao `/api/` ao VIP do servico backend; o Swarm distribui as
 conexoes entre as quatro replicas por round-robin (nao e afinidade por usuario).
 O ALB distribui as conexoes externas entre os dois frontends. O manager fica
 em modo drain.
-Na stack Swarm, somente a porta do frontend e publicada; backend e etiquetas
-sao internos. Os brokers locais publicam AMQP em 5672, restrito ao Security Group
+Na stack Swarm, frontend publica a porta 80 e Redis publica 6379 em modo host,
+sem regra de entrada no security group para Redis; backend e etiquetas sao
+internos. Os brokers locais publicam AMQP em 5672, restrito ao Security Group
 backend, e administracao somente em `127.0.0.1:15672`, via tunel SSH.
 O acesso MySQL fica restrito aos backends e a comunicacao entre os bancos
 necessaria ao dump. Os dois RabbitMQ ficam acessiveis pelos backends.
@@ -908,6 +973,63 @@ producer publicar em um broker e o consumer estiver conectado apenas ao outro,
 a mensagem aguardara no primeiro. Conectar ao segundo broker nao recupera as
 mensagens do primeiro; planeje uma topologia compartilhada antes de depender
 de failover entre os brokers.
+
+### Grafana privado no manager
+
+A imagem fornecida em `lamar-grafanavProd.tar` foi carregada como
+`lamar-grafana:v1` e publicada em `guilhermebarros297/lamar-grafana:v1`.
+O bootstrap executa `codetracker-grafana` na manager AZ1 como container Docker
+independente, com `restart: unless-stopped` e limite de 512 MiB.
+O manager permanece em `Drain`; nao recebe tarefas da aplicacao. Nao foram
+criadas EC2 adicionais nem regras publicas para Grafana.
+Na `t3.small` de 2 GiB, isso deixa aproximadamente 1,5 GiB para SO, Docker e
+controle Swarm; valide memoria e CPU antes de adicionar plugins ou paineis pesados.
+A perda da manager interrompe tanto Grafana quanto o controle do cluster.
+
+O instalador fica no Metadata `GrafanaInstaller`, baixado pelo verificador
+do manager antes do deploy da aplicacao para respeitar o limite de UserData.
+Falhas de download, inicializacao ou healthcheck impedem o sinal de sucesso
+da `CreationPolicy`. O healthcheck consulta `/api/health`.
+O arquivo de senha e montado somente para leitura; o Grafana usa
+`GF_SECURITY_ADMIN_PASSWORD__FILE`. Acesso anonimo e cadastro de usuarios
+estao desabilitados. `NoEcho` nao protege o valor incluido no UserData.
+
+Use o output `GrafanaTunnelCommand` para abrir um tunel SSH pelo bastion
+e acesse **http://localhost:3000**, usuario `admin`, com a senha informada no
+parametro `GrafanaAdminPassword`. A porta e publicada somente em
+`127.0.0.1:3000` na manager, nao no ALB.
+Se `-J` nao usar sua chave no bastion, use o `ProxyCommand`:
+
+```bash
+ssh -i Chave.pem -o IdentitiesOnly=yes \
+  -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@IP_DO_BASTION" \
+  -N -L 3000:localhost:3000 ubuntu@IP_PRIVADO_DA_MANAGER
+```
+
+O volume `grafana-data` persiste usuarios, dashboards e datasources em
+`/var/lib/grafana` entre reinicios do container. E local a EC2: nao e backup,
+nem replica entre AZs; substituir ou excluir a EC2 pode perder esses dados.
+A senha inicial so e aplicada na criacao do banco interno do Grafana;
+mudar o parametro nao redefine automaticamente a senha de um volume existente.
+
+A imagem inspecionada nao inclui `grafana.db` nem dashboards/datasources
+provisionados. Um `docker save` nao exporta dados de volumes. Se existiam
+paineis em outro container, exporte-os ou preserve o volume separadamente.
+O Grafana inicia vazio; nao foi configurado datasource MySQL, nao foi aberto
+acesso do manager ao banco e o repositorio SQL atual nao foi alterado.
+A integracao do datasource e do novo banco sera definida apos receber o link.
+
+Diagnostico por SSH na manager:
+
+```bash
+sudo docker ps --filter name=codetracker-grafana
+sudo docker inspect --format '{{.State.Health.Status}}' codetracker-grafana
+curl --fail http://localhost:3000/api/health
+sudo docker logs --tail 100 codetracker-grafana
+```
+
+Esta mudanca prepara a criacao de uma stack; atualizar o template de uma
+stack existente nao reexecuta automaticamente o bootstrap nem instala o Grafana.
 
 ### Recuperacao automatica do MySQL
 
@@ -1585,8 +1707,9 @@ esse hash por um BCrypt da senha informada em `AdminPassword`. Entre pelo
 nem `JwtSecret`. A mudanca de parametros em uma stack existente nao redefine
 a senha na VM ja inicializada: o UserData roda apenas na criacao da instancia.
 Revise/remova os dados de demonstracao e troque as credenciais antes de expor
-a aplicacao para uso real. O backend e etiquetas recebem a mesma conta SMTP
-por `MAIL_USERNAME` e pelo secret `MAIL_PASSWORD`; etiquetas recebe ainda
+a aplicacao para uso real. O backend recebe a conta SMTP por `MAIL_USERNAME`
+e pelo secret `MAIL_PASSWORD`; etiquetas recebe a mesma conta por
+`SPRING_MAIL_USERNAME` e pelo secret `SPRING_MAIL_PASSWORD`, alem de
 `ETIQUETA_EMAIL_DESTINATARIO`, o banco MySQL e os brokers RabbitMQ.
 O registro `solicitacao_etiqueta` e criado no banco pelo Hibernate (`update`).
 
@@ -1754,6 +1877,9 @@ python -m unittest discover -s ".\IaC_Grupo7\IaC CloudFormation\tests" -p databa
   Cada host compartilha recursos e dominio de falha com dois backends e uma replica etiquetas.
   O volume Docker `rabbitmq-data` e local, nao e backup externo nem armazenamento
   compartilhado; preserve mensagens e definicoes antes de substituir a EC2.
+- Os dois Redis sao caches locais independentes, sem persistencia, replicacao
+  ou failover entre si. A perda do worker tambem perde seu cache; as replicas
+  Java sobreviventes continuam usando somente o cache de sua propria EC2.
 - O ALB usa HTTP. Configure HTTPS e cookies seguros antes de uso em producao.
 - O SSH publico do bastion continua aberto no template; restrinja ao seu IP.
 - Ha custos com oito EC2 (quatro `t3.micro`, duas `t3.small` e duas `t3.medium`),

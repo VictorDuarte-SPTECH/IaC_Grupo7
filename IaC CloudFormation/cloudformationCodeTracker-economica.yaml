@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CodeTracker economico: uma EC2 x86 com Docker Compose, MySQL, RabbitMQ,
-  backend, etiquetas e frontend. Sem alta disponibilidade. Liga as 06h
+  Redis, backend, etiquetas e frontend. Sem alta disponibilidade. Liga as 06h
   e desliga as 22h de Brasilia todos os dias.
 
 Parameters:
@@ -13,7 +13,7 @@ Parameters:
     Type: String
     Default: t3a.small
     AllowedValues: [t3a.small, t3.small, t3a.medium, t3.medium]
-    Description: Minimo de 2 GiB para os cinco containers; nao usar AMI ARM.
+    Description: Minimo de 2 GiB para os seis containers; nao usar AMI ARM.
   UbuntuAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
@@ -38,7 +38,7 @@ Parameters:
     AllowedPattern: '[a-z0-9][a-z0-9_-]*'
   ApplicationImageTag:
     Type: String
-    Default: v1.0.1
+    Default: v1.0.3
     AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
   DatabasePassword:
     Type: String
@@ -236,6 +236,18 @@ Resources:
                   interval: 15s
                   timeout: 10s
                   retries: 20
+              redis:
+                image: ericksptech/redis_grupo07:v1.0
+                restart: unless-stopped
+                mem_limit: 128m
+                memswap_limit: 256m
+                command: [redis-server, --save, '', --appendonly, 'no', --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+                healthcheck:
+                  test: [CMD-SHELL, 'test "$$(redis-cli ping)" = PONG']
+                  interval: 10s
+                  timeout: 3s
+                  retries: 3
+                  start_period: 10s
               backend:
                 image: ${DockerHubNamespace}/codetracker-backend:${ApplicationImageTag}
                 restart: unless-stopped
@@ -245,6 +257,8 @@ Resources:
                   DB_HOST: mysql
                   DB_NAME: lamar
                   DB_USERNAME: lamar
+                  CACHE_HOST: redis
+                  CACHE_PORT: '6379'
                   SPRING_CONFIG_IMPORT: 'configtree:/run/secrets/'
                   SPRING_RABBITMQ_ADDRESSES: 'rabbitmq:5672'
                   SPRING_RABBITMQ_USERNAME: '${RabbitMqUser}'
@@ -255,6 +269,7 @@ Resources:
                 depends_on:
                   mysql: {condition: service_healthy}
                   rabbitmq: {condition: service_healthy}
+                  redis: {condition: service_healthy}
               etiquetas:
                 image: ${DockerHubNamespace}/codetracker-etiquetas:${ApplicationImageTag}
                 restart: unless-stopped
@@ -271,9 +286,13 @@ Resources:
                   SPRING_RABBITMQ_USERNAME: '${RabbitMqUser}'
                   SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE: '3'
                   JAVA_TOOL_OPTIONS: '-Xms32m -Xmx192m -XX:ActiveProcessorCount=2'
-                  MAIL_USERNAME: '${MailUsername}'
+                  SPRING_MAIL_USERNAME: '${MailUsername}'
                   ETIQUETA_EMAIL_DESTINATARIO: '${EtiquetaEmailDestinatario}'
-                secrets: [DB_PASSWORD, spring.rabbitmq.password, MAIL_PASSWORD]
+                secrets:
+                  - DB_PASSWORD
+                  - spring.rabbitmq.password
+                  - source: MAIL_PASSWORD
+                    target: SPRING_MAIL_PASSWORD
                 depends_on:
                   mysql: {condition: service_healthy}
                   rabbitmq: {condition: service_healthy}
@@ -299,7 +318,7 @@ Resources:
             chmod 0444 secrets/DB_PASSWORD secrets/spring.rabbitmq.password secrets/JWT_SECRET secrets/MAIL_PASSWORD
             chmod 0755 init
             chmod 0644 init/01-schema.sql
-            docker compose up -d --wait --wait-timeout 900 mysql rabbitmq
+            docker compose up -d --wait --wait-timeout 900 mysql rabbitmq redis
             docker compose exec -T mysql mysql --defaults-extra-file=/run/secrets/mysql.cnf <<'SQL'
             CREATE USER IF NOT EXISTS 'lamar'@'%' IDENTIFIED BY '${DatabasePassword}';
             ALTER USER 'lamar'@'%' IDENTIFIED BY '${DatabasePassword}';

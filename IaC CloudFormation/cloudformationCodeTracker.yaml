@@ -3,7 +3,8 @@ Description: >-
   Infraestrutura principal da Lamar Auto Pecas: VPC em duas zonas de
   disponibilidade, instancias EC2, volume EBS, Application Load Balancer,
   bastion SSH, um manager Docker Swarm, MySQL com recuperacao automatica
-  entre AZs e um broker RabbitMQ em cada worker backend.
+  entre AZs, um broker RabbitMQ e um cache Redis em cada worker backend,
+  e Grafana privado no manager.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -54,6 +55,10 @@ Metadata:
         Parameters:
           - EnableBackupArchive
           - BackupCleanupRoleName
+      - Label:
+          default: '9. Grafana privado'
+        Parameters:
+          - GrafanaAdminPassword
 
 Parameters:
   EnvironmentName:
@@ -73,7 +78,7 @@ Parameters:
   BackendInstanceType:
     Type: String
     Default: t3.medium
-    Description: Tipo dos dois workers backend; hospedam backend, etiquetas e RabbitMQ.
+    Description: Tipo dos dois workers backend; hospedam backend, etiquetas, RabbitMQ e Redis.
 
   DatabaseInstanceType:
     Type: String
@@ -93,9 +98,18 @@ Parameters:
 
   ApplicationImageTag:
     Type: String
-    Default: v1.0.1
+    Default: v1.0.3
     Description: Tag publicada para backend, frontend e etiquetas. O frontend deve usar /api.
     AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+
+  GrafanaAdminPassword:
+    Type: String
+    NoEcho: true
+    Description: Senha inicial do usuario admin do Grafana; nao altera senhas de um volume ja inicializado.
+    MinLength: 12
+    MaxLength: 128
+    AllowedPattern: '[a-zA-Z0-9._~!@#%^+=-]+'
+    ConstraintDescription: Use de 12 a 128 caracteres sem espacos.
 
   KeyName:
     Type: AWS::EC2::KeyPair::KeyName
@@ -1441,6 +1455,45 @@ Resources:
   SwarmManagerInstance:
     Type: AWS::EC2::Instance
     Metadata:
+      GrafanaInstaller: |
+        #!/bin/bash
+        set -euo pipefail
+        chown 472:0 /opt/codetracker/grafana-admin-password
+        chmod 400 /opt/codetracker/grafana-admin-password
+        if docker container inspect codetracker-grafana > /dev/null 2>&1; then
+          docker start codetracker-grafana
+        else
+          docker volume create grafana-data
+          docker run --rm --network none --user 0 \
+            --volume grafana-data:/var/lib/grafana \
+            --entrypoint chown guilhermebarros297/lamar-grafana:v1 \
+            -R 472:0 /var/lib/grafana
+          docker run --detach \
+            --name codetracker-grafana \
+            --restart unless-stopped \
+            --memory 512m \
+            --publish 127.0.0.1:3000:3000 \
+            --env GF_SECURITY_ADMIN_USER=admin \
+            --env GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana-admin-password \
+            --env GF_AUTH_ANONYMOUS_ENABLED=false \
+            --env GF_USERS_ALLOW_SIGN_UP=false \
+            --volume grafana-data:/var/lib/grafana \
+            --mount type=bind,source=/opt/codetracker/grafana-admin-password,target=/run/secrets/grafana-admin-password,readonly \
+            --health-cmd 'wget -q -O /dev/null http://127.0.0.1:3000/api/health' \
+            --health-interval 15s \
+            --health-timeout 5s \
+            --health-retries 3 \
+            --health-start-period 60s \
+            guilhermebarros297/lamar-grafana:v1
+        fi
+        for attempt in $(seq 1 60); do
+          if [ "$(docker inspect --format '{{.State.Health.Status}}' codetracker-grafana)" = healthy ]; then
+            exit 0
+          fi
+          sleep 5
+        done
+        echo "Grafana no manager nao ficou saudavel em cinco minutos." >&2
+        exit 1
       StackCompose: !Sub |
         version: '3.8'
         services:
@@ -1452,6 +1505,8 @@ Resources:
               DB_USERNAME: '${DatabaseUser}'
               SPRING_CONFIG_IMPORT: 'configtree:/run/secrets/'
               MAIL_USERNAME: '${MailUsername}'
+              CACHE_HOST: '{{.Node.Hostname}}'
+              CACHE_PORT: '6379'
               SPRING_RABBITMQ_ADDRESSES: '${BackendInstanceAz1.PrivateIp}:5672,${BackendInstanceAz2.PrivateIp}:5672'
               SPRING_RABBITMQ_USERNAME: '${RabbitMqUser}'
               SPRING_DATASOURCE_HIKARI_CONNECTIONTIMEOUT: '10000'
@@ -1467,9 +1522,13 @@ Resources:
                 target: JWT_SECRET
               - source: mail_password
                 target: MAIL_PASSWORD
+            extra_hosts:
+              - 'backend-az1:${BackendInstanceAz1.PrivateIp}'
+              - 'backend-az2:${BackendInstanceAz2.PrivateIp}'
             networks:
               application:
                 aliases: [backend]
+              cache: {}
             deploy:
               replicas: 4
               endpoint_mode: vip
@@ -1493,7 +1552,7 @@ Resources:
               SPRING_JPA_HIBERNATE_DDL_AUTO: 'update'
               SPRING_RABBITMQ_ADDRESSES: '${BackendInstanceAz1.PrivateIp}:5672,${BackendInstanceAz2.PrivateIp}:5672'
               SPRING_RABBITMQ_USERNAME: '${RabbitMqUser}'
-              MAIL_USERNAME: '${MailUsername}'
+              SPRING_MAIL_USERNAME: '${MailUsername}'
               ETIQUETA_EMAIL_DESTINATARIO: '${EtiquetaEmailDestinatario}'
               JAVA_TOOL_OPTIONS: '-XX:MaxRAMPercentage=65.0'
             secrets:
@@ -1502,7 +1561,7 @@ Resources:
               - source: rabbitmq_password
                 target: spring.rabbitmq.password
               - source: mail_password
-                target: MAIL_PASSWORD
+                target: SPRING_MAIL_PASSWORD
             networks:
               application:
                 aliases: [etiquetas]
@@ -1517,6 +1576,31 @@ Resources:
               restart_policy:
                 condition: any
                 delay: 10s
+          redis:
+            image: ericksptech/redis_grupo07:v1.0
+            ports:
+              - target: 6379
+                published: 6379
+                protocol: tcp
+                mode: host
+            healthcheck:
+              test: ["CMD-SHELL", "test \"$$(redis-cli ping)\" = PONG"]
+              interval: 10s
+              timeout: 3s
+              retries: 3
+              start_period: 10s
+            networks:
+              - cache
+            deploy:
+              mode: global
+              placement:
+                constraints: [node.labels.tier == backend]
+              resources:
+                limits:
+                  memory: 256M
+              restart_policy:
+                condition: any
+                delay: 5s
           frontend:
             image: ${DockerHubNamespace}/codetracker-frontend:${ApplicationImageTag}
             ports:
@@ -1542,6 +1626,8 @@ Resources:
           application:
             driver: overlay
             attachable: true
+          cache:
+            driver: overlay
         secrets:
           database_password:
             external: true
@@ -1592,6 +1678,13 @@ Resources:
           exit "$exit_status"
         }
         trap signal_manager_failure EXIT
+
+        aws cloudformation describe-stack-resource \
+          --region '${AWS::Region}' --stack-name '${AWS::StackName}' \
+          --logical-resource-id SwarmManagerInstance \
+          --query StackResourceDetail.Metadata --output text \
+          | python3 -c 'import json, sys; print(json.load(sys.stdin)["GrafanaInstaller"])' \
+          | bash
 
         WORKERS_READY=false
         for attempt in $(seq 1 60); do
@@ -1659,10 +1752,11 @@ Resources:
               $1 == "codetracker_backend" && $2 == "4/4" { ready++ }
               $1 == "codetracker_frontend" && $2 == "2/2" { ready++ }
               $1 == "codetracker_etiquetas" && $2 == "2/2" { ready++ }
+              $1 == "codetracker_redis" && $2 == "2/2" { ready++ }
               END { print ready + 0 }
             ')
 
-          if [ "$READY_SERVICES" = 3 ]; then
+          if [ "$READY_SERVICES" = 4 ]; then
             if curl --fail --silent --show-error --max-time 15 \
               'http://${ApplicationLoadBalancer.DNSName}/' > /dev/null; then
               BACKEND_STATUS=$(curl \
@@ -1778,8 +1872,8 @@ Resources:
           printf '%s' '${DatabasePassword}' | docker secret create codetracker-db-password -
           printf '%s' '${RabbitMqPassword}' | docker secret create codetracker-rabbitmq-password -
           printf '%s' '${JwtSecret}' | docker secret create codetracker-jwt-secret -
-          # Base64 evita interpretar caracteres da senha como comandos; nao e criptografia.
-          # Somente Gmail remove os espacos usados na apresentacao da senha de app.
+          # Base64 impede comandos; nao criptografa.
+          # Gmail: remove somente espacos de apresentacao.
           printf '%s' '${MailPasswordBase64}' | base64 --decode \
             | python3 -c 'import sys; value = sys.stdin.buffer.read(); gmail = sys.argv[1].lower().endswith(("@gmail.com", "@googlemail.com")); sys.stdout.buffer.write(value.replace(b" ", b"") if gmail else value)' '${MailUsername}' \
             | docker secret create codetracker-mail-password -
@@ -1791,6 +1885,7 @@ Resources:
             --value '${AWS::StackId}' \
             --overwrite
           mkdir -p /opt/codetracker
+          printf '%s' '${GrafanaAdminPassword}' > /opt/codetracker/grafana-admin-password
 
           BOOTSTRAP_STAGE=swarm-configuration-download
           aws cloudformation describe-stack-resource \
@@ -2914,6 +3009,10 @@ Resources:
           TargetGroupArn: !Ref WebTargetGroup
 
 Outputs:
+  GrafanaTunnelCommand:
+    Description: Tunel via bastion; acesse http://localhost:3000 e entre como admin.
+    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} -N -L 3000:localhost:3000 ubuntu@${SwarmManagerInstance.PrivateIp}'
+
   BackupGpgSecretArn:
     Condition: BackupArchiveEnabled
     Description: Custodia GPG (privada e senha); excluida junto com a stack.

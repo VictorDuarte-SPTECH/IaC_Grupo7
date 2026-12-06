@@ -1,4 +1,4 @@
-"""Offline contracts for backend/RabbitMQ consolidation (requires PyYAML)."""
+"""Offline contracts for backend, RabbitMQ and Redis placement (requires PyYAML)."""
 
 import base64
 import collections
@@ -150,6 +150,72 @@ class SwarmConfigurationTests(unittest.TestCase):
         workers = worker_script.split("<<'NODES'\n", 1)[1].split("\nNODES", 1)[0].splitlines()
         self.assertEqual(len([line for line in workers if line.strip()]), 4)
 
+    def test_backend_uses_redis_on_its_own_worker_without_routing_mesh(self):
+        compose = yaml.safe_load(self.renderer.render(
+            self.template["Resources"]["SwarmManagerInstance"]["Metadata"]["StackCompose"]
+        ))
+        backend = compose["services"]["backend"]
+        redis = compose["services"]["redis"]
+        self.assertEqual(redis["deploy"]["mode"], "global")
+        self.assertEqual(
+            redis["deploy"]["placement"]["constraints"],
+            backend["deploy"]["placement"]["constraints"],
+        )
+        self.assertEqual(backend["environment"]["CACHE_HOST"], "{{.Node.Hostname}}")
+        hosts = dict(host.split(":", 1) for host in backend["extra_hosts"])
+        for zone, address in (("az1", "10.0.0.100"), ("az2", "10.0.0.116")):
+            self.assertEqual(hosts["backend-" + zone], address)
+        port = redis["ports"][0]
+        self.assertEqual(port["mode"], "host")
+        self.assertEqual(port["target"], port["published"])
+        self.assertEqual(str(port["published"]), backend["environment"]["CACHE_PORT"])
+        self.assertEqual(set(redis["networks"]), {"cache"})
+        self.assertIn("cache", backend["networks"])
+        self.assertNotIn("cache", compose["services"]["frontend"]["networks"])
+        self.assertNotIn("cache", compose["services"]["etiquetas"]["networks"])
+        self.assertFalse(compose["networks"]["cache"].get("internal", False))
+        self.assertEqual(redis["healthcheck"]["test"][0], "CMD-SHELL")
+        self.assertIn('test "$$(redis-cli ping)" = PONG', redis["healthcheck"]["test"])
+
+    def test_smtp_configuration_matches_each_application_image(self):
+        services = yaml.safe_load(self.renderer.render(
+            self.template["Resources"]["SwarmManagerInstance"]["Metadata"]["StackCompose"]
+        ))["services"]
+        for service, username, password in (
+            ("backend", "MAIL_USERNAME", "MAIL_PASSWORD"),
+            ("etiquetas", "SPRING_MAIL_USERNAME", "SPRING_MAIL_PASSWORD"),
+        ):
+            with self.subTest(service=service):
+                environment = services[service]["environment"]
+                self.assertEqual(environment[username], self.renderer.parameters["MailUsername"])
+                self.assertEqual(environment["SPRING_CONFIG_IMPORT"], "configtree:/run/secrets/")
+                mounts = {mount["source"]: mount["target"] for mount in services[service]["secrets"]}
+                self.assertEqual(mounts["mail_password"], password)
+                self.assertNotIn(password, environment)
+
+    def test_redis_host_port_is_not_opened_in_backend_security_groups(self):
+        resources = self.template["Resources"]
+        compose = yaml.safe_load(self.renderer.render(
+            resources["SwarmManagerInstance"]["Metadata"]["StackCompose"]
+        ))
+        port = compose["services"]["redis"]["ports"][0]["published"]
+        for name in ("BackendInstanceAz1", "BackendInstanceAz2"):
+            groups = resources[name]["Properties"]["NetworkInterfaces"][0]["GroupSet"]
+            rules = [
+                rule for group in groups
+                for rule in resources[group["Ref"]]["Properties"].get("SecurityGroupIngress", [])
+            ]
+            rules.extend(
+                resource["Properties"] for resource in resources.values()
+                if resource["Type"] == "AWS::EC2::SecurityGroupIngress"
+                and resource["Properties"]["GroupId"] in groups
+            )
+            for rule in rules:
+                with self.subTest(backend=name, rule=rule):
+                    self.assertNotEqual(str(rule["IpProtocol"]), "-1")
+                    if str(rule["IpProtocol"]) in ("tcp", "6"):
+                        self.assertFalse(rule["FromPort"] <= port <= rule["ToPort"])
+
     def test_userdata_fits_after_realistic_and_long_parameter_substitution(self):
         parameters = {
             "AWS::StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/" + "s" * 128 + "/00000000-0000-0000-0000-000000000000",
@@ -169,6 +235,7 @@ class SwarmConfigurationTests(unittest.TestCase):
             "RabbitMqPassword": "r" * 128,
             "AdminPassword": "a" * 72,
             "JwtSecret": "j" * 128,
+            "GrafanaAdminPassword": "g" * 128,
             "EtiquetaEmailDestinatario": "recipient" + "m" * 200 + "@example.com",
             "BackupArchiveBucket": "b" * 63,
             "BackupArchiveCleanup": "backup-cleanup-" + "b" * 63,
@@ -207,6 +274,34 @@ class SwarmConfigurationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             for key in targets.values():
                 self.assertEqual((Path(directory) / key).read_text(encoding="utf-8"), metadata[key])
+
+    def test_grafana_is_private_and_independent_of_drained_manager_swarm(self):
+        manager = self.script("SwarmManagerInstance")
+        metadata = self.renderer.render(self.template["Resources"]["SwarmManagerInstance"]["Metadata"])
+        compose = yaml.safe_load(metadata["StackCompose"])
+        self.assertNotIn("grafana", compose["services"])
+        self.assertIn("--availability drain", manager)
+        worker = metadata["WorkerSetupScript"]
+        self.assertIn('["GrafanaInstaller"]', worker)
+        self.assertLess(worker.index('["GrafanaInstaller"]'), worker.index("WORKERS_READY=false"))
+        installer = metadata["GrafanaInstaller"]
+        self.assertIn("chmod 400 /opt/codetracker/grafana-admin-password", installer)
+        self.assertIn("--publish 127.0.0.1:3000:3000", installer)
+        self.assertNotIn("--publish 3000:3000", installer)
+        self.assertIn("--memory 512m", installer)
+        self.assertIn("--restart unless-stopped", installer)
+        self.assertIn("--volume grafana-data:/var/lib/grafana", installer)
+        self.assertIn("GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana-admin-password", installer)
+        self.assertIn("GF_AUTH_ANONYMOUS_ENABLED=false", installer)
+        self.assertIn("GF_USERS_ALLOW_SIGN_UP=false", installer)
+        self.assertIn("grafana-admin-password,readonly", installer)
+        self.assertIn("nao ficou saudavel", installer)
+        password = self.template["Parameters"]["GrafanaAdminPassword"]
+        self.assertTrue(password["NoEcho"])
+        self.assertNotIn("Default", password)
+        self.assertGreaterEqual(password["MinLength"], 12)
+        output = self.renderer.render(self.template["Outputs"]["GrafanaTunnelCommand"]["Value"])
+        self.assertIn("-N -L 3000:localhost:3000", output)
 
     def test_only_backends_start_persistent_brokers_before_joining(self):
         for name, resource in self.template["Resources"].items():
@@ -305,8 +400,9 @@ class SwarmConfigurationTests(unittest.TestCase):
         etiquetas = services["etiquetas"]["deploy"]
         backend_mib = int(backend["resources"]["limits"]["memory"].removesuffix("M"))
         etiquetas_mib = int(etiquetas["resources"]["limits"]["memory"].removesuffix("M"))
-        total_mib = backend["placement"]["max_replicas_per_node"] * backend_mib + etiquetas_mib + 1024
-        self.assertLess(total_mib, 4096)
+        redis_mib = int(services["redis"]["deploy"]["resources"]["limits"]["memory"].removesuffix("M"))
+        total_mib = backend["placement"]["max_replicas_per_node"] * backend_mib + etiquetas_mib + redis_mib + 1024
+        self.assertLessEqual(total_mib, 4096 - 768)
 
 
 if __name__ == "__main__":
