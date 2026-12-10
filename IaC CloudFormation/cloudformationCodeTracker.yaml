@@ -19,6 +19,7 @@ Metadata:
           default: '2. Capacidade das instancias e sistema operacional'
         Parameters:
           - InstanceType
+          - BastionInstanceType
           - BackendInstanceType
           - FrontendInstanceType
           - DatabaseInstanceType
@@ -28,6 +29,8 @@ Metadata:
         Parameters:
           - DockerHubNamespace
           - ApplicationImageTag
+          - FrontendImageTag
+          - EtiquetasImageTag
       - Label:
           default: '4. Banco de dados MySQL'
         Parameters:
@@ -59,6 +62,7 @@ Metadata:
           default: '9. Grafana privado'
         Parameters:
           - GrafanaAdminPassword
+          - GrafanaDatabasePassword
 
 Parameters:
   EnvironmentName:
@@ -73,12 +77,17 @@ Parameters:
   InstanceType:
     Type: String
     Default: t3.small
-    Description: Tipo das EC2 manager e bastion.
+    Description: Tipo da EC2 manager; t3.small tem 2 GiB de RAM e 2 vCPUs.
+
+  BastionInstanceType:
+    Type: String
+    Default: t2.micro
+    Description: Tipo da EC2 bastion; t2.micro tem 1 GiB de RAM e 1 vCPU.
 
   BackendInstanceType:
     Type: String
-    Default: t3.medium
-    Description: Tipo dos dois workers backend; hospedam backend, etiquetas, RabbitMQ e Redis.
+    Default: t3.large
+    Description: Tipo dos dois workers backend; t3.large tem 8 GiB de RAM e 2 vCPUs. Hospedam backend, etiquetas, RabbitMQ e Redis.
 
   DatabaseInstanceType:
     Type: String
@@ -98,14 +107,35 @@ Parameters:
 
   ApplicationImageTag:
     Type: String
+    Default: v1.0.4
+    Description: Tag publicada para o backend.
+    AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+
+  FrontendImageTag:
+    Type: String
+    Default: v1.0.6
+    Description: Tag publicada para o frontend, que deve usar /api.
+    AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+
+  EtiquetasImageTag:
+    Type: String
     Default: v1.0.3
-    Description: Tag publicada para backend, frontend e etiquetas. O frontend deve usar /api.
+    Description: Tag publicada para o servico de etiquetas, independente de backend e frontend.
     AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
 
   GrafanaAdminPassword:
     Type: String
     NoEcho: true
     Description: Senha inicial do usuario admin do Grafana; nao altera senhas de um volume ja inicializado.
+    MinLength: 12
+    MaxLength: 128
+    AllowedPattern: '[a-zA-Z0-9._~!@#%^+=-]+'
+    ConstraintDescription: Use de 12 a 128 caracteres sem espacos.
+
+  GrafanaDatabasePassword:
+    Type: String
+    NoEcho: true
+    Description: Senha exclusiva do usuario MySQL somente leitura usado pelas duas fontes do Grafana.
     MinLength: 12
     MaxLength: 128
     AllowedPattern: '[a-zA-Z0-9._~!@#%^+=-]+'
@@ -213,6 +243,12 @@ Parameters:
     Type: String
     Description: E-mail que recebe as etiquetas geradas pelo consumer.
     AllowedPattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+
+Rules:
+  SeparateAnalyticsDatabase:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DatabaseName, lamar_analytics]]
+        AssertDescription: O banco da aplicacao deve ser diferente de lamar_analytics.
 
 Conditions:
   BackupArchiveEnabled: !Equals [!Ref EnableBackupArchive, 'true']
@@ -442,7 +478,6 @@ Resources:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Properties:
-      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-backup-cleanup'
       RetentionInDays: 7
 
   BackupCleanupFunction:
@@ -931,6 +966,24 @@ Resources:
       ToPort: 3306
       SourceSecurityGroupId: !Ref DatabaseSecurityGroup
 
+  GrafanaDatabaseClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Identifica somente a manager como cliente MySQL do Grafana
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+
+  GrafanaDatabaseIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DatabaseSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      SourceSecurityGroupId: !Ref GrafanaDatabaseClientSecurityGroup
+
   DatabasePrivateHostedZone:
     Type: AWS::Route53::HostedZone
     Properties:
@@ -955,7 +1008,7 @@ Resources:
       - PublicDefaultRoute
     Properties:
       ImageId: !Ref UbuntuAmiId
-      InstanceType: !Ref InstanceType
+      InstanceType: !Ref BastionInstanceType
       IamInstanceProfile: !Ref InstanceProfileName
       KeyName: !Ref KeyName
       NetworkInterfaces:
@@ -1012,6 +1065,35 @@ Resources:
   BootstrapSignalHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
+      RedisInsightInstaller: |
+        BOOTSTRAP_STAGE=redisinsight-start
+        docker volume create redisinsight-data
+        docker run --detach \
+          --name redisinsight \
+          --restart unless-stopped \
+          --memory 512m \
+          --network host \
+          --env RI_APP_HOST=127.0.0.1 \
+          --env RI_APP_PORT=5540 \
+          --env RI_REDIS_HOST=127.0.0.1 \
+          --env RI_REDIS_PORT=6379 \
+          --env "RI_REDIS_ALIAS=$(hostname)-redis" \
+          --volume redisinsight-data:/data \
+          redis/redisinsight@sha256:2c4684628233e6f3aee1d8279b54cd19f420afb64b8ce6d9cc477919c234373d
+        REDISINSIGHT_READY=false
+        for attempt in $(seq 1 60); do
+          if curl --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:5540/api/health/ > /dev/null; then
+            REDISINSIGHT_READY=true
+            break
+          fi
+          sleep 5
+        done
+        if [ "$REDISINSIGHT_READY" != true ]; then
+          echo 'RedisInsight nao ficou saudavel no backend.' >&2
+          docker logs --tail 50 redisinsight >&2
+          exit 1
+        fi
       FluentBitInstaller: |
         configure_fluent_bit() {
           local region="$1" bucket="$2" resource="$3" codename token instance_id
@@ -1455,18 +1537,63 @@ Resources:
   SwarmManagerInstance:
     Type: AWS::EC2::Instance
     Metadata:
-      GrafanaInstaller: |
+      GrafanaInstaller: !Sub |
         #!/bin/bash
         set -euo pipefail
+        install -d -m 755 /opt/codetracker/grafana-datasources
+        cat > /opt/codetracker/grafana-datasources/mysql.yaml <<'DATASOURCES'
+        apiVersion: 1
+        datasources:
+          - name: Lamar Aplicacao
+            uid: lamar-application
+            type: mysql
+            access: proxy
+            url: ${DatabaseEndpointRecord}:3306
+            user: codetracker_grafana
+            isDefault: true
+            editable: false
+            jsonData:
+              database: ${DatabaseName}
+              maxOpenConns: 5
+              maxIdleConns: 2
+              connMaxLifetime: 60
+            secureJsonData:
+              password: $GRAFANA_MYSQL_PASSWORD
+          - name: Lamar Analytics
+            uid: lamar-analytics
+            type: mysql
+            access: proxy
+            url: ${DatabaseEndpointRecord}:3306
+            user: codetracker_grafana
+            editable: false
+            jsonData:
+              database: lamar_analytics
+              maxOpenConns: 5
+              maxIdleConns: 2
+              connMaxLifetime: 60
+            secureJsonData:
+              password: $GRAFANA_MYSQL_PASSWORD
+        DATASOURCES
+        chmod 644 /opt/codetracker/grafana-datasources/mysql.yaml
         chown 472:0 /opt/codetracker/grafana-admin-password
         chmod 400 /opt/codetracker/grafana-admin-password
         if docker container inspect codetracker-grafana > /dev/null 2>&1; then
-          docker start codetracker-grafana
+          if [ "$(docker inspect --format '{{.Config.Image}}' codetracker-grafana)" != guilhermebarros297/lamar-grafana:v2 ]; then
+            echo "Grafana existente com imagem antiga; recrie somente o container com v2 preservando grafana-data." >&2
+            exit 1
+          fi
+          if ! docker inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' codetracker-grafana \
+            | grep -Fxq /etc/grafana/provisioning/datasources; then
+            echo "Grafana existente sem provisioning MySQL; recrie o container preservando grafana-data." >&2
+            exit 1
+          fi
+          docker update --memory 512m codetracker-grafana
+          docker restart codetracker-grafana
         else
           docker volume create grafana-data
           docker run --rm --network none --user 0 \
             --volume grafana-data:/var/lib/grafana \
-            --entrypoint chown guilhermebarros297/lamar-grafana:v1 \
+            --entrypoint chown guilhermebarros297/lamar-grafana:v2 \
             -R 472:0 /var/lib/grafana
           docker run --detach \
             --name codetracker-grafana \
@@ -1475,16 +1602,19 @@ Resources:
             --publish 127.0.0.1:3000:3000 \
             --env GF_SECURITY_ADMIN_USER=admin \
             --env GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana-admin-password \
+            --env-file /opt/codetracker/grafana-mysql.env \
+            --env GF_PLUGINS_PREINSTALL_DISABLED=true \
             --env GF_AUTH_ANONYMOUS_ENABLED=false \
             --env GF_USERS_ALLOW_SIGN_UP=false \
             --volume grafana-data:/var/lib/grafana \
+            --mount type=bind,source=/opt/codetracker/grafana-datasources,target=/etc/grafana/provisioning/datasources,readonly \
             --mount type=bind,source=/opt/codetracker/grafana-admin-password,target=/run/secrets/grafana-admin-password,readonly \
             --health-cmd 'wget -q -O /dev/null http://127.0.0.1:3000/api/health' \
             --health-interval 15s \
             --health-timeout 5s \
             --health-retries 3 \
             --health-start-period 60s \
-            guilhermebarros297/lamar-grafana:v1
+            guilhermebarros297/lamar-grafana:v2
         fi
         for attempt in $(seq 1 60); do
           if [ "$(docker inspect --format '{{.State.Health.Status}}' codetracker-grafana)" = healthy ]; then
@@ -1537,12 +1667,12 @@ Resources:
                 max_replicas_per_node: 2
               resources:
                 limits:
-                  memory: 768M
+                  memory: 1536M
               restart_policy:
                 condition: any
                 delay: 10s
           etiquetas:
-            image: ${DockerHubNamespace}/codetracker-etiquetas:${ApplicationImageTag}
+            image: ${DockerHubNamespace}/codetracker-etiquetas:${EtiquetasImageTag}
             environment:
               BACKEND_API_BASE_URL: 'http://backend:8080'
               DB_HOST: '${DatabaseEndpointRecord}'
@@ -1602,7 +1732,7 @@ Resources:
                 condition: any
                 delay: 5s
           frontend:
-            image: ${DockerHubNamespace}/codetracker-frontend:${ApplicationImageTag}
+            image: ${DockerHubNamespace}/codetracker-frontend:${FrontendImageTag}
             ports:
               - target: 80
                 published: 80
@@ -1646,14 +1776,12 @@ Resources:
         Description=Configura workers e publica a aplicacao no Docker Swarm
         After=docker.service
         Requires=docker.service
-        StartLimitIntervalSec=0
 
         [Service]
         Type=oneshot
         ExecStart=/usr/local/sbin/label-swarm-workers
         RemainAfterExit=yes
-        Restart=on-failure
-        RestartSec=15
+        Restart=no
 
         [Install]
         WantedBy=multi-user.target
@@ -1687,7 +1815,7 @@ Resources:
           | bash
 
         WORKERS_READY=false
-        for attempt in $(seq 1 60); do
+        for attempt in $(seq 1 90); do
           ALL_WORKERS_READY=true
 
           while read -r NODE_NAME TIER ZONE; do
@@ -1718,7 +1846,7 @@ Resources:
         done
 
         if [ "$WORKERS_READY" != true ]; then
-          echo "Os workers previstos nao ficaram prontos no Swarm apos 10 minutos." >&2
+          echo "Os workers previstos nao ficaram prontos no Swarm apos 15 minutos (90 verificacoes)." >&2
           docker node ls >&2
           exit 1
         fi
@@ -1808,6 +1936,7 @@ Resources:
           GroupSet:
             - !Ref PrivateSshSecurityGroup
             - !Ref SwarmSecurityGroup
+            - !Ref GrafanaDatabaseClientSecurityGroup
           SubnetId: !Ref WebSubnetAz1
       Tags:
         - Key: Name
@@ -1821,6 +1950,7 @@ Resources:
           BOOTSTRAP_SIGNAL_URL='${BootstrapSignalHandle}'
           ${BootstrapScript}
 
+          STACK_ID='${AWS::StackId}'
           install_packages ca-certificates curl unzip python3 docker.io openssh-server
           install_aws_cli
           install_fluent_bit '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackName}' '${ArchiveBucket}'
@@ -1882,14 +2012,15 @@ Resources:
             --region "$REGION" \
             --name '/${EnvironmentName}/swarm/stack-id' \
             --type String \
-            --value '${AWS::StackId}' \
+            --value "$STACK_ID" \
             --overwrite
           mkdir -p /opt/codetracker
           printf '%s' '${GrafanaAdminPassword}' > /opt/codetracker/grafana-admin-password
+          printf '%s\n' 'GRAFANA_MYSQL_PASSWORD=${GrafanaDatabasePassword}' > /opt/codetracker/grafana-mysql.env
 
           BOOTSTRAP_STAGE=swarm-configuration-download
           aws cloudformation describe-stack-resource \
-            --region '${AWS::Region}' --stack-name '${AWS::StackName}' \
+            --region "$REGION" --stack-name "$STACK_ID" \
             --logical-resource-id SwarmManagerInstance \
             --query StackResourceDetail.Metadata --output text \
             | python3 -c 'import json, sys; from pathlib import Path
@@ -1902,7 +2033,7 @@ Resources:
 
           systemctl daemon-reload
           systemctl enable label-swarm-workers.service
-          install_backup_archive '${EnableBackupArchive}' '${AWS::Region}' '${AWS::StackId}' \
+          install_backup_archive '${EnableBackupArchive}' '${AWS::Region}' "$STACK_ID" \
             '${ArchiveBucket}' app
           systemctl start --no-block label-swarm-workers.service
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
@@ -2027,6 +2158,10 @@ Resources:
             exit 1
           fi
 
+          BOOTSTRAP_STAGE=redisinsight-download
+          fetch_bootstrap_script "$REGION" '${AWS::StackId}' RedisInsightInstaller /opt/redisinsight-install.sh
+          source /opt/redisinsight-install.sh
+
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
 
           ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
@@ -2148,6 +2283,10 @@ Resources:
             exit 1
           fi
 
+          BOOTSTRAP_STAGE=redisinsight-download
+          fetch_bootstrap_script "$REGION" '${AWS::StackId}' RedisInsightInstaller /opt/redisinsight-install.sh
+          source /opt/redisinsight-install.sh
+
         - BootstrapScript: !FindInMap [Bootstrap, Common, Script]
           ArchiveBucket: !If [BackupArchiveEnabled, !Ref BackupArchiveBucket, '']
           ArchiveCleanup: !If [BackupArchiveEnabled, !Ref BackupArchiveCleanup, 'disabled']
@@ -2165,6 +2304,61 @@ Resources:
 
   DatabaseInstance:
     Type: AWS::EC2::Instance
+    Metadata:
+      AnalyticsInstaller: !Sub |
+        #!/bin/bash
+        set -euo pipefail
+        umask 077
+        password=$(cat /etc/codetracker/grafana-mysql-password)
+        marker=/var/lib/mysql/.lamar-analytics-import-complete
+        checksum=fc298ee1c41e33550c9ca6bfb3710f58a9ab7d60f5c9b0e2f67ab33122ac3060
+        temporary=$(mktemp /tmp/lamar-analytics.XXXXXX.sql)
+        read_only=$(mysql --batch --skip-column-names --execute 'SELECT @@global.read_only;')
+        super_read_only=$(mysql --batch --skip-column-names --execute 'SELECT @@global.super_read_only;')
+        cleanup() {
+          status=$?
+          trap - EXIT
+          rm -f -- "$temporary"
+          if ! mysql --execute "SET GLOBAL read_only=$read_only; SET GLOBAL super_read_only=$super_read_only;"; then
+            echo "Falha ao restaurar protecao de escrita do MySQL." >&2
+            exit 1
+          fi
+          exit "$status"
+        }
+        trap cleanup EXIT
+        mysql --execute 'SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;'
+        if [ ! -f "$marker" ]; then
+          table_count=$(mysql --batch --skip-column-names --execute \
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'lamar_analytics';")
+          if [ "$table_count" != 0 ]; then
+            echo "lamar_analytics existente sem marcador; importacao abortada para preservar dados." >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --max-time 120 \
+            https://raw.githubusercontent.com/GustavoZiliotto/AnaliseDados_Grupo7/548e0e5470331d60a36080db667d843ef3514e9b/Grafana/dumpBd.sql \
+            --output "$temporary"
+          printf '%s  %s\n' "$checksum" "$temporary" | sha256sum --check --status
+          mysql --execute 'CREATE DATABASE IF NOT EXISTS lamar_analytics CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;'
+          mysql --default-character-set=utf8mb4 --database=lamar_analytics < "$temporary"
+          table_count=$(mysql --batch --skip-column-names --execute \
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'lamar_analytics';")
+          if [ "$table_count" != 20 ]; then
+            echo "Importacao analitica incompleta: esperado 20 tabelas." >&2
+            exit 1
+          fi
+          printf '%s\n' "$checksum" > "$marker"
+        elif [ "$(cat "$marker")" != "$checksum" ]; then
+          echo "Versao da base analitica diferente; migre explicitamente sem sobrescrever dados." >&2
+          exit 1
+        fi
+        mysql <<SQL
+        CREATE USER IF NOT EXISTS 'codetracker_grafana'@'10.0.0.%' IDENTIFIED BY '$password';
+        ALTER USER 'codetracker_grafana'@'10.0.0.%' IDENTIFIED BY '$password';
+        REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'codetracker_grafana'@'10.0.0.%';
+        GRANT SELECT, SHOW VIEW ON \`${DatabaseName}\`.* TO 'codetracker_grafana'@'10.0.0.%';
+        GRANT SELECT, SHOW VIEW ON lamar_analytics.* TO 'codetracker_grafana'@'10.0.0.%';
+        SQL
     DependsOn:
       - BackendSubnetAz2RouteTableAssociation
       - PrivateDefaultRouteAz2
@@ -2288,6 +2482,18 @@ Resources:
           GRANT SHOW_ROUTINE ON *.* TO 'codetracker_backup'@'10.0.0.%';
           FLUSH PRIVILEGES;
           SQL
+
+          BOOTSTRAP_STAGE=database-analytics
+          install -d -m 700 /etc/codetracker
+          printf '%s' '${GrafanaDatabasePassword}' > /etc/codetracker/grafana-mysql-password
+          aws cloudformation describe-stack-resource \
+            --region '${AWS::Region}' --stack-name '${AWS::StackId}' \
+            --logical-resource-id DatabaseInstance \
+            --query StackResourceDetail.Metadata --output text \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["AnalyticsInstaller"], end="")' \
+            > /usr/local/sbin/codetracker-analytics-install
+          chmod 700 /usr/local/sbin/codetracker-analytics-install
+          bash /usr/local/sbin/codetracker-analytics-install
 
           BOOTSTRAP_STAGE=admin-account
           ADMIN_RECORD=$(printf '%s\n' '${AdminPassword}' | htpasswd -niB -C 10 admin)
@@ -2663,6 +2869,17 @@ Resources:
           SET GLOBAL super_read_only=ON;
           SQL
 
+          BOOTSTRAP_STAGE=database-analytics
+          printf '%s' '${GrafanaDatabasePassword}' > /etc/codetracker/grafana-mysql-password
+          aws cloudformation describe-stack-resource \
+            --region '${AWS::Region}' --stack-name '${AWS::StackId}' \
+            --logical-resource-id DatabaseInstance \
+            --query StackResourceDetail.Metadata --output text \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["AnalyticsInstaller"], end="")' \
+            > /usr/local/sbin/codetracker-analytics-install
+          chmod 700 /usr/local/sbin/codetracker-analytics-install
+          bash /usr/local/sbin/codetracker-analytics-install
+
           BOOTSTRAP_STAGE=database-recovery-configuration
           log_bootstrap "Iniciando etapa $BOOTSTRAP_STAGE."
           cat > /etc/codetracker/primary.cnf <<'CLIENT'
@@ -3011,7 +3228,7 @@ Resources:
 Outputs:
   GrafanaTunnelCommand:
     Description: Tunel via bastion; acesse http://localhost:3000 e entre como admin.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} -N -L 3000:localhost:3000 ubuntu@${SwarmManagerInstance.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" -N -L 127.0.0.1:3000:localhost:3000 ubuntu@${SwarmManagerInstance.PrivateIp}'
 
   BackupGpgSecretArn:
     Condition: BackupArchiveEnabled
@@ -3047,11 +3264,11 @@ Outputs:
 
   SwarmManagerSshCommand:
     Description: Comando base para acessar o manager pelo bastion.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} ubuntu@${SwarmManagerInstance.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" ubuntu@${SwarmManagerInstance.PrivateIp}'
 
   SwarmManagerSftpCommand:
     Description: Comando base para enviar arquivos ao manager pelo bastion.
-    Value: !Sub 'sftp -i <chave.pem> -o ProxyJump=ubuntu@${BastionEip} ubuntu@${SwarmManagerInstance.PrivateIp}'
+    Value: !Sub 'sftp -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" ubuntu@${SwarmManagerInstance.PrivateIp}'
 
 
   DatabasePrivateIp:
@@ -3072,7 +3289,7 @@ Outputs:
 
   DatabaseStandbySshCommand:
     Description: Acesso ao banco de recuperacao e seus logs de dump e failover.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} ubuntu@${DatabaseStandbyInstance.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" ubuntu@${DatabaseStandbyInstance.PrivateIp}'
 
   RabbitMqPrivateIp:
     Description: IP do backend AZ1 que tambem hospeda RabbitMQ e etiquetas.
@@ -3084,11 +3301,11 @@ Outputs:
 
   RabbitMqSshCommand:
     Description: Acesso ao backend AZ1 e seu broker RabbitMQ pelo bastion.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} ubuntu@${BackendInstanceAz1.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" ubuntu@${BackendInstanceAz1.PrivateIp}'
 
   RabbitMqManagementTunnelCommand:
     Description: Tunel SSH para acessar a interface RabbitMQ em http://localhost:15672.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} -L 15672:localhost:15672 ubuntu@${BackendInstanceAz1.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" -L 15672:localhost:15672 ubuntu@${BackendInstanceAz1.PrivateIp}'
 
   RabbitMqAz2PrivateIp:
     Description: IP do backend AZ2 que tambem hospeda RabbitMQ e etiquetas.
@@ -3100,8 +3317,16 @@ Outputs:
 
   RabbitMqAz2SshCommand:
     Description: Acesso ao backend AZ2 e seu broker RabbitMQ pelo bastion.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} ubuntu@${BackendInstanceAz2.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" ubuntu@${BackendInstanceAz2.PrivateIp}'
 
   RabbitMqAz2ManagementTunnelCommand:
     Description: Tunel local 15673 para o painel do broker AZ2.
-    Value: !Sub 'ssh -i <chave.pem> -J ubuntu@${BastionEip} -L 15673:localhost:15672 ubuntu@${BackendInstanceAz2.PrivateIp}'
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" -L 15673:localhost:15672 ubuntu@${BackendInstanceAz2.PrivateIp}'
+
+  RedisInsightAz1TunnelCommand:
+    Description: Tunel SSH para RedisInsight AZ1 em http://localhost:5540.
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" -N -L 127.0.0.1:5540:127.0.0.1:5540 ubuntu@${BackendInstanceAz1.PrivateIp}'
+
+  RedisInsightAz2TunnelCommand:
+    Description: Tunel SSH para RedisInsight AZ2 em http://localhost:5541.
+    Value: !Sub 'ssh -i Chave.pem -o IdentitiesOnly=yes -o "ProxyCommand=ssh -i Chave.pem -o IdentitiesOnly=yes -W %h:%p ubuntu@${BastionEip}" -N -L 127.0.0.1:5541:127.0.0.1:5540 ubuntu@${BackendInstanceAz2.PrivateIp}'

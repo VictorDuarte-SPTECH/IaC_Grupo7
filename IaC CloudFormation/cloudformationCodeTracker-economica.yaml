@@ -39,6 +39,12 @@ Parameters:
   ApplicationImageTag:
     Type: String
     Default: v1.0.3
+    Description: Tag do backend e do servico de etiquetas.
+    AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+  FrontendImageTag:
+    Type: String
+    Default: v1.0.6
+    Description: Tag do frontend, independente do backend e do servico de etiquetas.
     AllowedPattern: '[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
   DatabasePassword:
     Type: String
@@ -298,7 +304,7 @@ Resources:
                   rabbitmq: {condition: service_healthy}
                   backend: {condition: service_started}
               frontend:
-                image: ${DockerHubNamespace}/codetracker-frontend:${ApplicationImageTag}
+                image: ${DockerHubNamespace}/codetracker-frontend:${FrontendImageTag}
                 restart: unless-stopped
                 mem_limit: 64m
                 memswap_limit: 128m
